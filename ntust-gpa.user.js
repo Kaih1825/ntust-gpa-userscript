@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.3.0
+// @version      4.3.1
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -658,16 +658,16 @@
   function trendChart(sems) {
     sems = sems.filter(s => Number.isFinite(s.gpa));
     if (sems.length < 2) return '';
-    const W = 520, H = 120, padL = 50, padR = 24, padT = 16, padB = 22;
+    const W = 520, H = 120, padL = 36, padR = 24, padT = 18, padB = 22, innerL = 20;
     const vals = sems.map(s => s.gpa);
     const lo = Math.max(0, Math.floor((Math.min(...vals) - 0.2) * 10) / 10);
     const hi = Math.min(4.3, Math.ceil((Math.max(...vals) + 0.1) * 10) / 10);
-    const X = i => padL + (W - padL - padR) * (i / (sems.length - 1));
+    const X = i => (padL + innerL) + (W - padL - innerL - padR) * (i / (sems.length - 1));
     const Y = v => padT + (H - padT - padB) * (1 - (v - lo) / ((hi - lo) || 1));
     let s = `<svg viewBox="0 0 ${W} ${H}" class="ngpa-svg" role="img" aria-label="GPA 趨勢">`;
     [lo, (lo + hi) / 2, hi].forEach(v => {
       s += `<line x1="${padL}" x2="${W - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e0e0e0"/>`;
-      s += `<text x="${padL - 4}" y="${Y(v) + 3}" text-anchor="end" class="ngpa-axis">${v.toFixed(1)}</text>`;
+      s += `<text x="${padL - 5}" y="${Y(v) + 3}" text-anchor="end" class="ngpa-axis">${v.toFixed(1)}</text>`;
     });
     s += `<polyline fill="none" stroke="#1976d2" stroke-width="2" points="${sems.map((x, i) => X(i) + ',' + Y(x.gpa)).join(' ')}"/>`;
     sems.forEach((x, i) => {
