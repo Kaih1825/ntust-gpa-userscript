@@ -4,9 +4,9 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.2.1
+// @version      4.3.0
 // @license      MIT
-// @description  打開台科大課程查詢的「課程資訊」時，顯示 myNTUST 歷年成績分佈與平均 GPA；有開 myNTUST 分頁時透過跨分頁通訊免 API Token 取得資料，否則使用官方 API；並在班級課表加上課程資訊按鈕
+// @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
 // @match        https://myntust.com/*
 // @connect      myntust.com
@@ -30,15 +30,20 @@
   const API_BASE = SITE + '/api/v1';
   const IS_MYNTUST = location.hostname === 'myntust.com' || location.hostname.endsWith('.myntust.com');
   const CACHE_TTL = 7 * 24 * 3600 * 1000;   // 成績資料快取 7 天
+  const EMPTY_CACHE_TTL = 24 * 3600 * 1000; // 無資料快取 1 天
   const GRADES = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D', 'E', 'X'];
   const CODE_RE = /\b[A-Z]{2,4}\d{5,7}[A-Z]?\b/;
   const RPC_ACK_TIMEOUT = 1000;
   const RPC_RES_TIMEOUT = 20000;
+  const RATE_LIMIT_COOLDOWN = 60 * 1000;
 
-  // ---------- 清掉舊版留下的資料 ----------
-  ['sessionJwt', 'debugCanvas', 'debugWebGL', 'debugFp', 'debugNonce', 'debugSig']
-    .forEach(k => GM_deleteValue(k));
-  GM_listValues().filter(k => k.startsWith('c2:')).forEach(k => GM_deleteValue(k));
+  // ---------- 清掉舊版留下的資料（僅執行一次） ----------
+  if (!GM_getValue('migratedV4', false)) {
+    ['sessionJwt', 'debugCanvas', 'debugWebGL', 'debugFp', 'debugNonce', 'debugSig']
+      .forEach(k => GM_deleteValue(k));
+    GM_listValues().filter(k => k.startsWith('c2:')).forEach(k => GM_deleteValue(k));
+    GM_setValue('migratedV4', true);
+  }
 
   // ---------- Token ----------
   const getToken = () => (GM_getValue('apiToken', '') || '').trim();
@@ -84,14 +89,23 @@
         : 'Token 無效或已停用';
       throw new GpaError('TOKEN', why);
     }
-    if (status === 429) throw new GpaError('LIMIT', 'API 請求太頻繁（每分鐘 120 次、每小時 600 次），稍後再試');
+    if (status === 429) {
+      rateLimitUntil = Date.now() + RATE_LIMIT_COOLDOWN;
+      throw new GpaError('LIMIT', 'API 請求太頻繁（每分鐘 120 次、每小時 600 次），請約 60 秒後再試');
+    }
     throw new GpaError('OTHER', (body && body.message) || ('HTTP ' + status));
   }
+
+  let rateLimitUntil = 0;
 
   function gmGet(path) {
     return new Promise((resolve, reject) => {
       const token = getToken();
       if (!token) return reject(new GpaError('NO_TOKEN', '尚未設定 API Token'));
+      const waitSec = Math.ceil((rateLimitUntil - Date.now()) / 1000);
+      if (waitSec > 0) {
+        return reject(new GpaError('LIMIT', `API 限流冷卻中，請約 ${waitSec} 秒後再試`));
+      }
       GM_xmlhttpRequest({
         method: 'GET',
         url: API_BASE + path,
@@ -495,48 +509,106 @@
     };
   }
 
-  function getCachedHistory(code) {
+  function getCachedEntry(code) {
     const cached = GM_getValue('c:' + code, null);
-    return (cached && cached.v === 2 && Date.now() - cached.t < CACHE_TTL) ? cached.d : null;
+    if (!cached || cached.v !== 2 || !cached.d) return null;
+    const isEmpty = !cached.d.semesters || !cached.d.semesters.length;
+    const ttl = isEmpty ? EMPTY_CACHE_TTL : CACHE_TTL;
+    return (Date.now() - cached.t < ttl) ? cached : null;
   }
 
-  async function getHistory(code) {
-    const cached = getCachedHistory(code);
-    if (cached) return cached;
+  function getCachedHistory(code) {
+    const entry = getCachedEntry(code);
+    return entry ? entry.d : null;
+  }
 
-    const key = 'c:' + code;
+  const inFlight = new Map();
 
-    let d = null;
-    try {
-      d = await rpcGetCourse(code);
-    } catch (e) {
-      if (e.kind === 'RPC_NO_TAB') {
-        if (getToken()) {
+  function syncTableCells(code, d) {
+    document.querySelectorAll('.ngpa-gpa-td').forEach(cell => {
+      if (cell.dataset.code === code) showGpaResult(cell, code, d);
+    });
+  }
+
+  async function getHistory(code, opts = {}) {
+    const force = !!opts.force;
+    const onStatus = typeof opts.onStatus === 'function' ? opts.onStatus : null;
+
+    if (!force) {
+      const entry = getCachedEntry(code);
+      if (entry) return { ...entry.d, cachedAt: entry.t, fromCache: true };
+    }
+
+    if (inFlight.has(code)) return inFlight.get(code);
+
+    const promise = (async () => {
+      let d = null;
+      try {
+        d = await rpcGetCourse(code);
+      } catch (e) {
+        if (e.kind === 'RPC_NO_TAB') {
+          if (getToken()) {
+            d = await fetchHistoryViaApi(code);
+          } else {
+            if (onStatus) onStatus('正在背景開啟 myNTUST 分頁…');
+            await ensureBackgroundTab();
+            if (onStatus) onStatus(`載入 ${code} 歷年成績中…`);
+            d = await rpcGetCourse(code);
+          }
+        } else if (e.kind === 'LOGIN' && getToken()) {
           d = await fetchHistoryViaApi(code);
         } else {
-          await ensureBackgroundTab();
-          d = await rpcGetCourse(code);
+          throw e;
         }
-      } else if (e.kind === 'LOGIN' && getToken()) {
-        d = await fetchHistoryViaApi(code);
-      } else {
-        throw e;
       }
+      const now = Date.now();
+      GM_setValue('c:' + code, { v: 2, t: now, d });
+      syncTableCells(code, d);
+      return { ...d, cachedAt: now, fromCache: false };
+    })();
+
+    inFlight.set(code, promise);
+    try {
+      return await promise;
+    } finally {
+      inFlight.delete(code);
     }
-    GM_setValue(key, { v: 2, t: Date.now(), d });
-    return d;
   }
 
   // ---------- 計算 ----------
   function aggregate(list) {
     const dist = Object.fromEntries(GRADES.map(g => [g, 0]));
-    let total = 0, wsum = 0;
+    let total = 0, gpaTotal = 0, wsum = 0;
     list.forEach(s => {
       GRADES.forEach(g => { dist[g] += s.grade_distribution[g] || 0; });
-      total += s.total_students;
-      wsum += s.gpa * s.total_students;
+      const n = Number(s.total_students) || 0;
+      total += n;
+      if (Number.isFinite(s.gpa) && n > 0) {
+        wsum += s.gpa * n;
+        gpaTotal += n;
+      }
     });
-    return { dist, total, gpa: total ? wsum / total : null };
+    return { dist, total, gpa: gpaTotal ? wsum / gpaTotal : null };
+  }
+
+  function calcStats(dist, total) {
+    if (!total) return { aPlus: 0, aAll: 0, fail: 0 };
+    const aPlus = (dist['A+'] || 0) / total * 100;
+    const aAll = ((dist['A+'] || 0) + (dist['A'] || 0) + (dist['A-'] || 0)) / total * 100;
+    const fail = ((dist['D'] || 0) + (dist['E'] || 0) + (dist['X'] || 0)) / total * 100;
+    return { aPlus, aAll, fail };
+  }
+
+  function fmtAge(ts) {
+    if (!ts) return '';
+    const diff = Date.now() - ts;
+    if (diff < 60 * 1000) return '剛剛更新';
+    const mins = Math.floor(diff / 60000);
+    if (mins < 60) return `快取於 ${mins} 分鐘前`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `快取於 ${hrs} 小時前`;
+    const days = Math.floor(hrs / 24);
+    return `快取於 ${days} 天前`;
   }
 
   function gpaColor(g) {
@@ -552,25 +624,32 @@
   const fmtSem = s => (s.length >= 4 ? s.slice(0, -1) + '-' + s.slice(-1) : s);
 
   // ---------- 圖表 (SVG) ----------
-  function barChart(dist, total) {
-    const W = 520, H = 170, padL = 30, padB = 22, padT = 16;
-    const max = Math.max(1, ...GRADES.map(g => dist[g]));
+  let chartMode = GM_getValue('chartMode', 'count'); // 'count' | 'pct'
+
+  function barChart(dist, total, mode) {
+    const isPct = mode === 'pct';
+    const W = 520, H = 170, padL = 34, padB = 22, padT = 16;
+    const rawVals = GRADES.map(g => isPct ? (total ? dist[g] / total * 100 : 0) : dist[g]);
+    const max = Math.max(isPct ? 10 : 1, ...rawVals);
     const bw = (W - padL) / GRADES.length;
     let s = `<svg viewBox="0 0 ${W} ${H}" class="ngpa-svg" role="img" aria-label="成績分佈">`;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (H - padT - padB) * (1 - i / 4);
+      const tick = max * i / 4;
       s += `<line x1="${padL}" x2="${W}" y1="${y}" y2="${y}" stroke="#e0e0e0"/>`;
-      s += `<text x="${padL - 4}" y="${y + 3}" text-anchor="end" class="ngpa-axis">${Math.round(max * i / 4)}</text>`;
+      s += `<text x="${padL - 4}" y="${y + 3}" text-anchor="end" class="ngpa-axis">${isPct ? Math.round(tick) + '%' : Math.round(tick)}</text>`;
     }
     GRADES.forEach((g, i) => {
-      const v = dist[g];
+      const count = dist[g];
+      const v = rawVals[i];
       const h = (H - padT - padB) * v / max;
       const x = padL + i * bw + bw * 0.15;
       const y = H - padB - h;
-      const pct = total ? (v / total * 100).toFixed(1) : 0;
+      const pct = total ? (count / total * 100).toFixed(1) : '0.0';
       const col = g.startsWith('A') ? '#2e7d32' : g.startsWith('B') ? '#1976d2' : g.startsWith('C') ? '#f9a825' : '#c62828';
-      s += `<rect x="${x}" y="${y}" width="${bw * 0.7}" height="${h}" fill="${col}" rx="2"><title>${g}: ${v} 人 (${pct}%)</title></rect>`;
-      if (v) s += `<text x="${x + bw * 0.35}" y="${y - 3}" text-anchor="middle" class="ngpa-val">${v}</text>`;
+      const label = isPct ? (v >= 10 ? Math.round(v) + '%' : v.toFixed(1) + '%') : String(count);
+      s += `<rect x="${x}" y="${y}" width="${bw * 0.7}" height="${h}" fill="${col}" rx="2"><title>${g}: ${count} 人 (${pct}%)</title></rect>`;
+      if (count) s += `<text x="${x + bw * 0.35}" y="${y - 3}" text-anchor="middle" class="ngpa-val">${label}</text>`;
       s += `<text x="${x + bw * 0.35}" y="${H - 6}" text-anchor="middle" class="ngpa-axis">${g}</text>`;
     });
     return s + '</svg>';
@@ -629,77 +708,127 @@
     }
   }
 
-  function wire(el, code) {
+  function wire(el, code, lecturer) {
     el.querySelectorAll('.ngpa-view').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); openMyntust(code); }));
-    el.querySelectorAll('.ngpa-retry').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); renderPanel(el, code); }));
+    el.querySelectorAll('.ngpa-retry').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); renderPanel(el, code, { lecturer }); }));
+    el.querySelectorAll('.ngpa-refresh').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); renderPanel(el, code, { lecturer, force: true }); }));
     el.querySelectorAll('.ngpa-settoken').forEach(b => b.addEventListener('click', e => {
       e.stopPropagation();
-      if (askToken()) renderPanel(el, code);
+      if (askToken()) renderPanel(el, code, { lecturer });
     }));
   }
 
-  function renderPanel(el, code) {
+  const normLecturer = s => String(s || '').replace(/\s+/g, '').replace(/[（(][^）)]*[）)]/g, '').toLowerCase();
+
+  function renderPanel(el, code, opts = {}) {
+    const currentLecturer = opts.lecturer || '';
+    const force = !!opts.force;
     el.innerHTML = `<div class="ngpa-msg">載入 ${esc(code)} 歷年成績中…</div>`;
-    getHistory(code).then(h => {
+    getHistory(code, {
+      force,
+      onStatus(msg) {
+        if (el.isConnected) el.innerHTML = `<div class="ngpa-msg">${esc(msg)}</div>`;
+      },
+    }).then(h => {
+      if (!el.isConnected) return;
       if (!h.semesters.length) {
-        el.innerHTML = `<div class="ngpa-msg">myNTUST 尚無 ${esc(code)} 的成績資料</div><div class="ngpa-actions">${viewBtn}</div>`;
-        wire(el, code);
+        const ageText = h.fromCache && h.cachedAt ? `・${fmtAge(h.cachedAt)}` : '';
+        el.innerHTML = `<div class="ngpa-msg">myNTUST 尚無 ${esc(code)} 的成績資料${ageText}</div>
+          <div class="ngpa-actions"><button type="button" class="ngpa-btn ngpa-refresh">重新整理</button>${viewBtn}</div>`;
+        wire(el, code, currentLecturer);
         return;
       }
+
       const all = aggregate(h.semesters);
-      const views = [{ key: 'all', label: '全部合計', dist: all.dist, total: all.total, gpa: all.gpa }]
-        .concat(h.semesters.slice().reverse().map(s => ({
+      const views = [{ key: 'all', label: '全部合計', dist: all.dist, total: all.total, gpa: all.gpa }];
+
+      // 「僅看此教師」篩選：當對話框有抓到授課教師，且歷年存在其他教師（或至少有符合的學期）時顯示
+      const curNorm = normLecturer(currentLecturer);
+      if (curNorm) {
+        const sameSems = h.semesters.filter(s => {
+          const sn = normLecturer(s.lecturer);
+          return sn && (sn === curNorm || sn.includes(curNorm) || curNorm.includes(sn));
+        });
+        if (sameSems.length > 0 && sameSems.length < h.semesters.length) {
+          const sa = aggregate(sameSems);
+          views.push({
+            key: 'same-lecturer',
+            label: `僅看 ${currentLecturer}`,
+            dist: sa.dist,
+            total: sa.total,
+            gpa: sa.gpa,
+            lecturer: `${sameSems.length} 個學期`,
+          });
+        }
+      }
+
+      h.semesters.slice().reverse().forEach(s => {
+        views.push({
           key: s.semester, label: fmtSem(s.semester), dist: s.grade_distribution,
           total: s.total_students, gpa: s.gpa, lecturer: s.lecturer,
-        })));
+        });
+      });
+
+      const cacheNote = h.fromCache && h.cachedAt ? fmtAge(h.cachedAt) : '剛剛更新';
       el.innerHTML = `
         <div class="ngpa-head">
           <span class="ngpa-title">歷年成績分佈</span>
           <span class="ngpa-big" style="background:${gpaColor(all.gpa)}">平均 GPA ${fmtGpa(all.gpa)}</span>
           <span class="ngpa-sub">${h.semesters.length} 個學期・共 ${all.total} 人（依人數加權）</span>
+          <span class="ngpa-mode-wrap">
+            <button type="button" class="ngpa-mode${chartMode === 'count' ? ' on' : ''}" data-mode="count">人數</button>
+            <button type="button" class="ngpa-mode${chartMode === 'pct' ? ' on' : ''}" data-mode="pct">%</button>
+          </span>
         </div>
         <div class="ngpa-chips">${views.map((v, i) =>
           `<button type="button" class="ngpa-chip${i === 0 ? ' on' : ''}" data-k="${esc(v.key)}">${esc(v.label)} <b style="color:${gpaColor(v.gpa)}">${fmtGpa(v.gpa)}</b></button>`
         ).join('')}</div>
         <div class="ngpa-detail"></div>
         ${h.semesters.length > 1 ? '<div class="ngpa-title2">GPA 趨勢</div>' + trendChart(h.semesters) : ''}
-        <div class="ngpa-foot">資料來源：${h.via === 'web' ? 'myNTUST（免 API 跨分頁）' : 'myNTUST 官方 API'}・${viewBtn}</div>`;
+        <div class="ngpa-foot">
+          <span>資料來源：${h.via === 'web' ? 'myNTUST（免 API 跨分頁）' : 'myNTUST 官方 API'}・${esc(cacheNote)}</span>
+          <button type="button" class="ngpa-btn ngpa-refresh">重新整理</button>
+          ${viewBtn}
+        </div>`;
+
       const detail = el.querySelector('.ngpa-detail');
+      let currentView = views[0];
       const show = v => {
-        detail.innerHTML = `<div class="ngpa-sub">${esc(v.label)}${v.lecturer ? '・' + esc(v.lecturer) : ''}・GPA <b>${fmtGpa(v.gpa)}</b>・${v.total} 人</div>` + barChart(v.dist, v.total);
+        currentView = v;
+        const st = calcStats(v.dist, v.total);
+        const statHtml = v.total
+          ? `<div class="ngpa-stats">
+              <span class="ngpa-stat a-plus">A+ <b>${st.aPlus.toFixed(1)}%</b></span>
+              <span class="ngpa-stat a-all">A 以上 <b>${st.aAll.toFixed(1)}%</b></span>
+              <span class="ngpa-stat fail">不及格 (D/E/X) <b>${st.fail.toFixed(1)}%</b></span>
+            </div>`
+          : '';
+        detail.innerHTML = `<div class="ngpa-sub">${esc(v.label)}${v.lecturer ? '・' + esc(v.lecturer) : ''}・GPA <b>${fmtGpa(v.gpa)}</b>・${v.total} 人</div>` +
+          statHtml + barChart(v.dist, v.total, chartMode);
       };
       show(views[0]);
+
       el.querySelectorAll('.ngpa-chip').forEach(b => b.addEventListener('click', e => {
         e.stopPropagation();
         el.querySelectorAll('.ngpa-chip').forEach(x => x.classList.toggle('on', x === b));
         show(views.find(v => v.key === b.dataset.k));
       }));
-      wire(el, code);
+      el.querySelectorAll('.ngpa-mode').forEach(b => b.addEventListener('click', e => {
+        e.stopPropagation();
+        chartMode = b.dataset.mode;
+        GM_setValue('chartMode', chartMode);
+        el.querySelectorAll('.ngpa-mode').forEach(x => x.classList.toggle('on', x === b));
+        show(currentView);
+      }));
+      wire(el, code, currentLecturer);
     }).catch(err => {
+      if (!el.isConnected) return;
       el.innerHTML = errorHtml(err);
-      wire(el, code);
+      wire(el, code, currentLecturer);
     });
   }
 
   // ---------- 班級課表：最右邊加上「課程資訊」按鈕 ----------
-  // 注入頁面腳本，呼叫課程查詢網站原本的 Vuex action 打開同一個「課程資訊」對話框
-  (function injectBridge() {
-    const sc = document.createElement('script');
-    sc.textContent = '(' + function () {
-      document.addEventListener('ngpa-open-detail', function (e) {
-        var code = String(e.detail || '');
-        var app = document.querySelector('#app');
-        var vm = app && app.__vue__;
-        if (!vm || !vm.$store) { alert('找不到課程資訊元件'); return; }
-        var st = vm.$store;
-        var item = (st.state.info || []).find(function (i) { return i.CourseNo === code; });
-        st.dispatch('queryDetial', { courseNo: code, Semester: (item && item.Semester) || st.state.select_semester });
-      });
-    } + ')();';
-    (document.head || document.documentElement).appendChild(sc);
-    sc.remove();
-  })();
-
   // 「無資料」之類只有一格 colspan 的列
   const isEmptyRow = tr => [...tr.children].some(td => td.colSpan > 1);
   const ownCell = el => ['ngpa-info-td', 'ngpa-info-th', 'ngpa-gpa-td', 'ngpa-gpa-th']
@@ -708,6 +837,7 @@
   function showGpaResult(cell, code, h) {
     cell.innerHTML = '';
     if (!h || !h.semesters.length) {
+      cell.dataset.gpa = '';
       const span = document.createElement('span');
       span.className = 'ngpa-gpa-none';
       span.textContent = '無資料';
@@ -716,6 +846,7 @@
       return;
     }
     const all = aggregate(h.semesters);
+    cell.dataset.gpa = Number.isFinite(all.gpa) ? String(all.gpa) : '';
     const pill = document.createElement('button');
     pill.type = 'button';
     pill.className = 'ngpa-gpa-val';
@@ -731,6 +862,7 @@
 
   function renderGpaCell(cell, code) {
     cell.dataset.code = code;
+    cell.dataset.gpa = '';
     cell.innerHTML = '';
     if (!code) return;
     const cached = getCachedHistory(code);
@@ -758,6 +890,96 @@
       });
     });
     cell.appendChild(btn);
+  }
+
+  function sortTableByGpa(table, th) {
+    const tbody = table.querySelector('tbody');
+    if (!tbody) return;
+    const rows = [...tbody.querySelectorAll(':scope > tr')].filter(tr => !isEmptyRow(tr));
+    if (!rows.length) return;
+    rows.forEach((tr, i) => {
+      if (tr.dataset.ngpaOrigIdx === undefined) tr.dataset.ngpaOrigIdx = String(i);
+    });
+
+    const cur = th.dataset.sortDir || 'none';
+    const next = cur === 'none' ? 'desc' : cur === 'desc' ? 'asc' : 'none';
+    th.dataset.sortDir = next;
+    th.textContent = next === 'desc' ? 'GPA ▼' : next === 'asc' ? 'GPA ▲' : 'GPA ⇅';
+
+    const gpaVal = tr => {
+      const td = tr.querySelector(':scope > .ngpa-gpa-td');
+      const v = td && td.dataset.gpa !== '' ? Number(td.dataset.gpa) : NaN;
+      return Number.isFinite(v) ? v : null;
+    };
+
+    const sorted = rows.slice().sort((a, b) => {
+      if (next === 'none') {
+        return Number(a.dataset.ngpaOrigIdx) - Number(b.dataset.ngpaOrigIdx);
+      }
+      const ga = gpaVal(a), gb = gpaVal(b);
+      if (ga == null && gb == null) return Number(a.dataset.ngpaOrigIdx) - Number(b.dataset.ngpaOrigIdx);
+      if (ga == null) return 1;
+      if (gb == null) return -1;
+      return next === 'desc' ? gb - ga : ga - gb;
+    });
+    sorted.forEach(tr => tbody.appendChild(tr));
+  }
+
+  function ensureTableToolbar(table) {
+    let bar = table.previousElementSibling;
+    if (bar && bar.classList.contains('ngpa-toolbar')) return bar;
+    bar = document.createElement('div');
+    bar.className = 'ngpa-toolbar';
+    bar.innerHTML = `
+      <button type="button" class="ngpa-batch-btn">一鍵查詢本頁 GPA</button>
+      <span class="ngpa-batch-status"></span>`;
+    table.parentElement.insertBefore(bar, table);
+
+    const btn = bar.querySelector('.ngpa-batch-btn');
+    const status = bar.querySelector('.ngpa-batch-status');
+    let running = false;
+    let cancelFlag = false;
+
+    btn.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (running) {
+        cancelFlag = true;
+        btn.textContent = '停止中…';
+        return;
+      }
+      const cells = [...table.querySelectorAll('tbody > tr > .ngpa-gpa-td')]
+        .filter(td => td.dataset.code && !getCachedHistory(td.dataset.code));
+      const codes = [...new Set(cells.map(td => td.dataset.code))];
+      if (!codes.length) {
+        status.textContent = '本頁課程皆已快取';
+        return;
+      }
+      running = true;
+      cancelFlag = false;
+      btn.textContent = '停止查詢';
+      let done = 0;
+      let errMsg = '';
+      for (const code of codes) {
+        if (cancelFlag) break;
+        status.textContent = `查詢中 ${done}/${codes.length}（${code}）`;
+        try {
+          await getHistory(code);
+        } catch (err) {
+          if (err && (err.kind === 'LOGIN' || err.kind === 'NO_TOKEN' || err.kind === 'TOKEN' || err.kind === 'LIMIT')) {
+            errMsg = err.message;
+            break;
+          }
+        }
+        done++;
+        status.textContent = `查詢中 ${done}/${codes.length}`;
+      }
+      running = false;
+      btn.textContent = '一鍵查詢本頁 GPA';
+      if (errMsg) status.textContent = `已停止：${errMsg}`;
+      else if (cancelFlag) status.textContent = `已停止（已完成 ${done}/${codes.length}）`;
+      else status.textContent = `完成（共查詢 ${done} 門）`;
+    });
+    return bar;
   }
 
   function processTables() {
@@ -788,10 +1010,18 @@
         if (gpaCell !== tr.firstElementChild) tr.insertBefore(gpaCell, tr.firstElementChild);
         if (needRender) renderGpaCell(gpaCell, code);
       });
+      if (hasCodes) ensureTableToolbar(table);
+
       if (!headRow.querySelector('.ngpa-gpa-th')) {
         const th = document.createElement('th');
         th.className = 'ngpa-gpa-th column text-xs-center';
-        th.textContent = 'GPA';
+        th.textContent = 'GPA ⇅';
+        th.title = '點擊依平均 GPA 排序';
+        th.dataset.sortDir = 'none';
+        th.addEventListener('click', e => {
+          e.stopPropagation();
+          sortTableByGpa(table, th);
+        });
         headRow.insertBefore(th, headRow.firstElementChild);
       }
 
@@ -838,10 +1068,16 @@
       const headline = dlg.querySelector('.headline');
       if (!headline || !/課程資訊|Course\s*Info/i.test(headline.textContent)) return;
       let code = null;
+      let lecturer = '';
       dlg.querySelectorAll('h3').forEach(h3 => {
-        if (!code && /課程代碼|Course\s*(No|Code)/i.test(h3.textContent)) {
-          const m = h3.parentElement.textContent.replace(h3.textContent, '').match(CODE_RE);
+        const label = h3.textContent || '';
+        const val = (h3.parentElement ? h3.parentElement.textContent.replace(label, '') : '').trim();
+        if (!code && /課程代碼|Course\s*(No|Code)/i.test(label)) {
+          const m = val.match(CODE_RE);
           if (m) code = m[0];
+        }
+        if (!lecturer && /授課教師|教師|Instructor|Teacher|Lecturer/i.test(label)) {
+          lecturer = val.split(/[、,\/]/)[0].trim();
         }
       });
       if (!code) {
@@ -855,11 +1091,12 @@
         box = document.createElement('div');
         box.className = 'ngpa-dlgbox';
         const container = dlg.querySelector('.container') || dlg.querySelector('.v-card');
+        if (!container || !container.parentElement) return;
         container.parentElement.insertBefore(box, container);
       }
       box.dataset.code = code;
       box.innerHTML = '<div class="ngpa-panel"></div>';
-      renderPanel(box.firstChild, code);
+      renderPanel(box.firstChild, code, { lecturer });
     });
   }
 
@@ -884,6 +1121,12 @@
 
     GM_addStyle(`
       .ngpa-info-th, .ngpa-gpa-th { white-space: nowrap; }
+      .ngpa-gpa-th { cursor: pointer; user-select: none; }
+      .ngpa-gpa-th:hover { color: #1976d2; }
+      .ngpa-toolbar { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-family: system-ui, sans-serif; }
+      .ngpa-batch-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
+      .ngpa-batch-btn:hover { background: #e3f2fd; }
+      .ngpa-batch-status { font-size: 12px; color: #616161; }
       .ngpa-info-td { padding: 0 5px !important; }
       .ngpa-gpa-td { padding: 0 6px !important; text-align: center; white-space: nowrap; }
       .ngpa-gpa-btn { border: 1px solid #b0bec5; color: #546e7a; background: #fafafa; border-radius: 12px; padding: 2px 9px; font-size: 11px; font-weight: 500; cursor: pointer; line-height: 1.5; transition: background .15s, border-color .15s, color .15s; }
@@ -899,7 +1142,15 @@
       .ngpa-title { font-size: 16px; font-weight: 700; }
       .ngpa-title2 { font-size: 13px; font-weight: 700; margin-top: 10px; color: #424242; }
       .ngpa-big { color: #fff; padding: 2px 10px; border-radius: 12px; font-weight: 700; font-size: 14px; }
+      .ngpa-mode-wrap { margin-left: auto; display: inline-flex; border: 1px solid #bdbdbd; border-radius: 12px; overflow: hidden; }
+      .ngpa-mode { border: 0; background: #fff; color: #616161; font-size: 11px; padding: 2px 9px; cursor: pointer; }
+      .ngpa-mode.on { background: #1976d2; color: #fff; font-weight: 600; }
       .ngpa-sub { font-size: 12px; color: #616161; margin: 4px 0; }
+      .ngpa-stats { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; font-size: 11px; }
+      .ngpa-stat { padding: 2px 8px; border-radius: 10px; background: #eeeeee; color: #424242; }
+      .ngpa-stat.a-plus { background: #e8f5e9; color: #2e7d32; }
+      .ngpa-stat.a-all { background: #e3f2fd; color: #1565c0; }
+      .ngpa-stat.fail { background: #ffebee; color: #c62828; }
       .ngpa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
       .ngpa-chip { border: 1px solid #bdbdbd; background: #fff; border-radius: 14px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
       .ngpa-chip.on { border-color: #1976d2; background: #e3f2fd; }
@@ -910,7 +1161,7 @@
       .ngpa-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
       .ngpa-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 16px; padding: 4px 14px; font-size: 13px; cursor: pointer; }
       .ngpa-btn:hover { background: #e3f2fd; }
-      .ngpa-foot { font-size: 11px; color: #9e9e9e; margin-top: 8px; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+      .ngpa-foot { font-size: 11px; color: #9e9e9e; margin-top: 8px; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
       .ngpa-foot .ngpa-btn { font-size: 11px; padding: 2px 10px; }
     `);
 
