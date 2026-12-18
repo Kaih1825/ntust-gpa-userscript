@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.4.0
+// @version      4.5.0
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -1050,7 +1050,7 @@
     bar = document.createElement('div');
     bar.className = 'ngpa-toolbar';
     bar.innerHTML = `
-      <button type="button" class="ngpa-batch-btn">一鍵查詢本頁 GPA</button>
+      <button type="button" class="ngpa-batch-btn">整頁GPA</button>
       <span class="ngpa-batch-status"></span>`;
     table.parentElement.insertBefore(bar, table);
 
@@ -1070,19 +1070,19 @@
         .filter(td => td.dataset.code && !getCachedHistory(td.dataset.code));
       const codes = [...new Set(cells.map(td => td.dataset.code))];
       if (!codes.length) {
-        status.textContent = '本頁課程皆已快取';
+        status.textContent = '已快取';
         return;
       }
       running = true;
       cancelFlag = false;
-      btn.textContent = '停止查詢';
+      btn.textContent = '停止';
       let done = 0;
       let failed = 0;
       let errMsg = '';
       for (let i = 0; i < codes.length; i++) {
         if (cancelFlag) break;
         const code = codes[i];
-        status.textContent = `查詢中 ${done + failed}/${codes.length}（${code}）`;
+        status.textContent = `${done + failed}/${codes.length}`;
         try {
           await getHistory(code);
           done++;
@@ -1102,15 +1102,15 @@
             b.title = (err && err.message) || '查詢失敗，點擊重試';
           });
         }
-        status.textContent = `查詢中 ${done + failed}/${codes.length}`;
+        status.textContent = `${done + failed}/${codes.length}`;
         if (!cancelFlag && i < codes.length - 1) await sleep(250);
       }
       running = false;
-      btn.textContent = '一鍵查詢本頁 GPA';
-      if (errMsg) status.textContent = `已停止：${errMsg}`;
-      else if (cancelFlag) status.textContent = `已停止（成功 ${done}，失敗 ${failed} / 共 ${codes.length}）`;
-      else if (failed > 0) status.textContent = `完成（成功 ${done} 門，失敗 ${failed} 門）`;
-      else status.textContent = `完成（共查詢 ${done} 門）`;
+      btn.textContent = '整頁GPA';
+      if (errMsg) status.textContent = errMsg;
+      else if (cancelFlag) status.textContent = `已停 ${done}/${codes.length}`;
+      else if (failed > 0) status.textContent = `完成 ${done}・失敗 ${failed}`;
+      else status.textContent = `完成 ${done}`;
     });
     return bar;
   }
@@ -1345,19 +1345,47 @@
     return false;
   }
 
+  function applyPresetViaVue(preset) {
+    return new Promise(resolve => {
+      const reqId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+      let settled = false;
+      const done = res => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        document.removeEventListener('ngpa-apply-preset-done', onDone);
+        resolve(res);
+      };
+      const onDone = e => {
+        const d = e && e.detail;
+        if (d && d.reqId === reqId) done(d);
+      };
+      const timer = setTimeout(() => done({ ok: false, fallback: true }), 12000);
+      document.addEventListener('ngpa-apply-preset-done', onDone);
+      document.dispatchEvent(new CustomEvent('ngpa-apply-preset', { detail: { reqId, preset } }));
+    });
+  }
+
   function refreshPresetBar(bar) {
     const applyBtn = bar.querySelector('.ngpa-preset-apply');
     const clearBtn = bar.querySelector('.ngpa-preset-clear');
+    const errEl = bar.querySelector('.ngpa-preset-err');
     const preset = getSavedPreset();
     if (preset) {
-      applyBtn.hidden = false;
-      clearBtn.hidden = false;
-      applyBtn.textContent = `帶入：${formatPresetLabel(preset)}`;
-      applyBtn.title = `自動帶入（保留目前學期）並查詢：\n${formatPresetFull(preset)}`;
+      bar.hidden = false;
+      applyBtn.textContent = formatPresetLabel(preset);
+      applyBtn.title = formatPresetFull(preset);
     } else {
-      applyBtn.hidden = true;
-      clearBtn.hidden = true;
+      bar.hidden = true;
+      errEl.textContent = '';
+      clearBtn.hidden = false;
     }
+  }
+
+  function flashSaveBtn(btn, label) {
+    clearTimeout(btn._ngpaTimer);
+    btn.textContent = label;
+    btn._ngpaTimer = setTimeout(() => { btn.textContent = '記住'; }, 1200);
   }
 
   function processClassPreset() {
@@ -1365,47 +1393,60 @@
     if (!found) return;
     const { row } = found;
     if (!row.parentElement) return;
+
+    // 「記住」按鈕放在「確定」右側
+    if (!row.querySelector('.ngpa-save-wrap')) {
+      const submitBtn = findSubmitBtn(row);
+      const submitWrap = submitBtn && (submitBtn.closest('.flex') || submitBtn.parentElement);
+      const saveWrap = document.createElement('div');
+      saveWrap.className = 'flex ngpa-save-wrap';
+      saveWrap.innerHTML = '<button type="button" class="ngpa-preset-save" title="記住學院、系別、學制、年級（不含學期）">記住</button>';
+      if (submitWrap && submitWrap.parentElement === row) {
+        row.insertBefore(saveWrap, submitWrap.nextSibling);
+      } else {
+        row.appendChild(saveWrap);
+      }
+      const saveBtn = saveWrap.querySelector('.ngpa-preset-save');
+      saveBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        const cur = findClassFilterRow();
+        if (!cur) return;
+        const preset = {};
+        for (const f of PRESET_FIELDS) preset[f.key] = getComboValue(cur.combos[f.key]);
+        if (!preset.college) {
+          flashSaveBtn(saveBtn, '請選學院');
+          return;
+        }
+        GM_setValue(PRESET_KEY, preset);
+        const barEl = cur.row.nextElementSibling;
+        if (barEl && barEl.classList.contains('ngpa-preset-bar')) refreshPresetBar(barEl);
+        flashSaveBtn(saveBtn, '已記');
+      });
+    }
+
     const next = row.nextElementSibling;
     if (next && next.classList.contains('ngpa-preset-bar')) return;
 
     const bar = document.createElement('div');
     bar.className = 'ngpa-preset-bar';
     bar.innerHTML = `
-      <button type="button" class="ngpa-preset-apply" hidden></button>
-      <button type="button" class="ngpa-preset-clear" title="清除記憶的班級條件" hidden>×</button>
-      <button type="button" class="ngpa-preset-save" title="記住目前的學院、系別、學制、年級（不含學期）">記住目前選擇</button>
-      <span class="ngpa-preset-status"></span>`;
+      <button type="button" class="ngpa-preset-apply"></button>
+      <button type="button" class="ngpa-preset-clear" title="清除">×</button>
+      <span class="ngpa-preset-err"></span>`;
     row.parentElement.insertBefore(bar, row.nextSibling);
 
     const applyBtn = bar.querySelector('.ngpa-preset-apply');
     const clearBtn = bar.querySelector('.ngpa-preset-clear');
-    const saveBtn = bar.querySelector('.ngpa-preset-save');
-    const status = bar.querySelector('.ngpa-preset-status');
+    const errEl = bar.querySelector('.ngpa-preset-err');
     let applying = false;
 
     refreshPresetBar(bar);
-
-    saveBtn.addEventListener('click', e => {
-      e.stopPropagation();
-      const cur = findClassFilterRow();
-      if (!cur) return;
-      const preset = {};
-      for (const f of PRESET_FIELDS) preset[f.key] = getComboValue(cur.combos[f.key]);
-      if (!preset.college) {
-        status.textContent = '請先選擇學院（與系別 / 學制 / 年級）再按記住';
-        return;
-      }
-      GM_setValue(PRESET_KEY, preset);
-      refreshPresetBar(bar);
-      status.textContent = `已記住：${formatPresetFull(preset)}`;
-    });
 
     clearBtn.addEventListener('click', e => {
       e.stopPropagation();
       if (applying) return;
       GM_deleteValue(PRESET_KEY);
       refreshPresetBar(bar);
-      status.textContent = '已清除記憶';
     });
 
     applyBtn.addEventListener('click', async e => {
@@ -1417,27 +1458,34 @@
         return;
       }
       applying = true;
+      errEl.textContent = '';
+      const origLabel = formatPresetLabel(preset);
+      const saveBtn = row.querySelector('.ngpa-preset-save');
       applyBtn.disabled = true;
-      saveBtn.disabled = true;
       clearBtn.disabled = true;
-      let changedParent = false;
+      if (saveBtn) saveBtn.disabled = true;
+      applyBtn.textContent = '…';
       try {
-        for (let i = 0; i < PRESET_FIELDS.length; i++) {
-          const f = PRESET_FIELDS[i];
+        // 優先透過頁面 Vue VSelect 元件直接設定，不彈出下拉選單
+        const res = await applyPresetViaVue(preset);
+        if (res && res.ok) return;
+        if (res && !res.fallback) {
+          errEl.textContent = `找不到「${res.value || res.field || ''}」`;
+          return;
+        }
+        // Fallback：若無法取得 Vue 實例，退回 DOM 點擊選單
+        let changedParent = false;
+        for (const f of PRESET_FIELDS) {
           const want = preset[f.key];
           if (!want) continue;
           const cur = findClassFilterRow();
-          if (!cur) {
-            status.textContent = '已離開班級課表頁面';
-            return;
-          }
+          if (!cur) return;
           const combo = cur.combos[f.key];
           if (!changedParent && getComboValue(combo) === want) continue;
-          status.textContent = `帶入中：${f.label}（${want}）…`;
-          if (changedParent) await sleep(300);
+          if (changedParent) await sleep(250);
           const ok = await selectComboOption(combo, want);
           if (!ok) {
-            status.textContent = `找不到「${f.label}：${want}」，請手動確認`;
+            errEl.textContent = `找不到「${want}」`;
             return;
           }
           changedParent = true;
@@ -1445,17 +1493,15 @@
         const cur = findClassFilterRow();
         const submitBtn = cur && findSubmitBtn(cur.row);
         if (submitBtn) {
-          await sleep(150);
+          await sleep(100);
           submitBtn.click();
-          status.textContent = `已帶入並查詢：${formatPresetFull(preset)}`;
-        } else {
-          status.textContent = `已帶入：${formatPresetFull(preset)}（請手動按確定）`;
         }
       } finally {
         applying = false;
         applyBtn.disabled = false;
-        saveBtn.disabled = false;
         clearBtn.disabled = false;
+        if (saveBtn) saveBtn.disabled = false;
+        applyBtn.textContent = origLabel;
       }
     });
   }
@@ -1512,6 +1558,159 @@
           var item = (st.state.info || []).find(function (i) { return i.CourseNo === code; });
           st.dispatch('queryDetial', { courseNo: code, Semester: (item && item.Semester) || st.state.select_semester });
         });
+
+        document.addEventListener('ngpa-apply-preset', function (e) {
+          var detail = e.detail || {};
+          var reqId = detail.reqId;
+          var preset = detail.preset || {};
+          var reply = function (payload) {
+            document.dispatchEvent(new CustomEvent('ngpa-apply-preset-done', {
+              detail: Object.assign({ reqId: reqId }, payload),
+            }));
+          };
+          var norm = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); };
+          var wait = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+          var fields = [
+            { key: 'college', label: '學院' },
+            { key: 'dept', label: '系別' },
+            { key: 'period', label: '學制' },
+            { key: 'grade', label: '年級' },
+          ];
+          var getCombo = function (row, label) {
+            var list = row.querySelectorAll('[role="combobox"].v-select');
+            for (var i = 0; i < list.length; i++) {
+              var c = list[i];
+              var inp = c.querySelector('input[aria-label]');
+              if (inp && norm(inp.getAttribute('aria-label')) === label) return c;
+              var lbl = c.querySelector('label.v-label');
+              if (lbl && norm(lbl.textContent) === label) return c;
+            }
+            return null;
+          };
+          var findVs = function (el) {
+            var cur = el;
+            for (var i = 0; i < 4 && cur; i++) {
+              if (cur.__vue__ && typeof cur.__vue__.selectItem === 'function') return cur.__vue__;
+              cur = cur.parentElement;
+            }
+            return null;
+          };
+          var findRow = function () {
+            var rows = document.querySelectorAll('main .layout.row');
+            for (var i = 0; i < rows.length; i++) {
+              var r = rows[i];
+              var map = {};
+              var ok = true;
+              for (var j = 0; j < fields.length; j++) {
+                var c = getCombo(r, fields[j].label);
+                if (!c) { ok = false; break; }
+                map[fields[j].key] = c;
+              }
+              if (ok) return { row: r, combos: map };
+            }
+            return null;
+          };
+          var itemText = function (vs, item) {
+            if (typeof vs.getText === 'function') return norm(vs.getText(item));
+            if (item == null) return '';
+            if (typeof item === 'object') {
+              var k = vs.itemText || 'text';
+              return norm(item[k] != null ? item[k] : (item.text != null ? item.text : item.name));
+            }
+            return norm(item);
+          };
+          var curVal = function (combo, vs) {
+            var sel = combo.querySelector('.v-select__selection');
+            if (sel && norm(sel.textContent)) return norm(sel.textContent);
+            if (vs && vs.selectedItems && vs.selectedItems.length) return itemText(vs, vs.selectedItems[0]);
+            return '';
+          };
+          var sigOf = function (vs) {
+            var arr = Array.isArray(vs.items) ? vs.items : [];
+            return arr.length + ':' + arr.map(function (x) { return itemText(vs, x); }).join('|');
+          };
+          var findMatch = function (vs, want) {
+            var arr = Array.isArray(vs.items) ? vs.items : [];
+            for (var i = 0; i < arr.length; i++) {
+              if (itemText(vs, arr[i]) === want) return arr[i];
+            }
+            return null;
+          };
+
+          (async function () {
+            var found = findRow();
+            if (!found) { reply({ ok: false, fallback: true }); return; }
+            var vms = {};
+            for (var k = 0; k < fields.length; k++) {
+              var fk = fields[k].key;
+              vms[fk] = findVs(found.combos[fk]);
+              if (!vms[fk]) { reply({ ok: false, fallback: true }); return; }
+            }
+
+            var changedParent = false;
+            var prevNextRef = null;
+            var prevNextSig = '';
+            for (var i = 0; i < fields.length; i++) {
+              var f = fields[i];
+              var want = norm(preset[f.key]);
+              if (!want) continue;
+              var vs = vms[f.key];
+              var combo = found.combos[f.key];
+
+              if (!changedParent && curVal(combo, vs) === want) continue;
+
+              // 上一層剛變更時，先等這一層的 items 陣列更新，避免選到上一系的舊選項
+              if (changedParent && prevNextRef && prevNextRef.length > 0) {
+                var staleEnd = Date.now() + 1200;
+                while (Date.now() < staleEnd) {
+                  if (vs.items !== prevNextRef || sigOf(vs) !== prevNextSig) break;
+                  await wait(30);
+                }
+              }
+
+              var match = null;
+              var deadline = Date.now() + 5000;
+              while (Date.now() < deadline) {
+                match = findMatch(vs, want);
+                if (match !== null) break;
+                await wait(30);
+              }
+              if (match === null) {
+                reply({ ok: false, field: f.label, value: want });
+                return;
+              }
+
+              // 記錄下一欄目前的 items 供防呆比對
+              prevNextRef = null;
+              prevNextSig = '';
+              for (var n = i + 1; n < fields.length; n++) {
+                if (norm(preset[fields[n].key])) {
+                  var nvs = vms[fields[n].key];
+                  prevNextRef = nvs.items;
+                  prevNextSig = sigOf(nvs);
+                  break;
+                }
+              }
+
+              vs.selectItem(match);
+              changedParent = true;
+              await wait(20);
+            }
+
+            var btns = found.row.querySelectorAll('button.v-btn');
+            var submitBtn = null;
+            for (var b = 0; b < btns.length; b++) {
+              if (/確定/.test(btns[b].textContent || '')) { submitBtn = btns[b]; break; }
+            }
+            if (submitBtn) {
+              await wait(80);
+              submitBtn.click();
+            }
+            reply({ ok: true });
+          })().catch(function () {
+            reply({ ok: false, fallback: true });
+          });
+        });
       } + ')();';
       (document.head || document.documentElement).appendChild(sc);
       sc.remove();
@@ -1525,15 +1724,17 @@
       .ngpa-batch-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
       .ngpa-batch-btn:hover { background: #e3f2fd; }
       .ngpa-batch-status { font-size: 12px; color: #616161; }
-      .ngpa-preset-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 0 4px; font-family: system-ui, sans-serif; }
+      .ngpa-save-wrap { flex: 0 0 auto !important; display: flex; align-items: center; padding-left: 4px; }
+      .ngpa-preset-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px; padding: 0 4px; font-family: system-ui, sans-serif; }
+      .ngpa-preset-bar[hidden] { display: none !important; }
       .ngpa-preset-apply { border: 1px solid #2e7d32; color: #fff; background: #2e7d32; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
       .ngpa-preset-apply:hover:not(:disabled) { background: #1b5e20; }
       .ngpa-preset-apply:disabled, .ngpa-preset-save:disabled, .ngpa-preset-clear:disabled { opacity: .6; cursor: default; }
-      .ngpa-preset-save { border: 1px solid #78909c; color: #455a64; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
+      .ngpa-preset-save { border: 1px solid #78909c; color: #455a64; background: #fff; border-radius: 18px; padding: 6px 14px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
       .ngpa-preset-save:hover:not(:disabled) { border-color: #1976d2; color: #1976d2; background: #e3f2fd; }
       .ngpa-preset-clear { border: 1px solid #e0e0e0; color: #757575; background: #fff; border-radius: 50%; width: 22px; height: 22px; line-height: 18px; text-align: center; padding: 0; font-size: 13px; cursor: pointer; }
       .ngpa-preset-clear:hover:not(:disabled) { border-color: #c62828; color: #c62828; background: #ffebee; }
-      .ngpa-preset-status { font-size: 12px; color: #616161; }
+      .ngpa-preset-err { font-size: 12px; color: #c62828; }
       .ngpa-info-td { padding: 0 5px !important; }
       .ngpa-gpa-td { padding: 0 6px !important; text-align: center; white-space: nowrap; }
       .ngpa-gpa-btn { border: 1px solid #b0bec5; color: #546e7a; background: #fafafa; border-radius: 12px; padding: 2px 9px; font-size: 11px; font-weight: 500; cursor: pointer; line-height: 1.5; transition: background .15s, border-color .15s, color .15s; }
