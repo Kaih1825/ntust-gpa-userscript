@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.6.4
+// @version      4.6.5
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -1208,59 +1208,67 @@
       });
       if (hasCodes) ensureTableToolbar(table);
 
-      if (!headRow.querySelector('.ngpa-gpa-th')) {
-        const th = document.createElement('th');
-        th.className = 'ngpa-gpa-th column text-xs-center';
-        th.textContent = 'GPA ⇅';
-        th.title = '點擊依平均 GPA 排序';
-        th.dataset.sortDir = 'none';
-        th.addEventListener('click', e => {
+      let gpaTh = headRow.querySelector(':scope > .ngpa-gpa-th');
+      if (!gpaTh) {
+        gpaTh = document.createElement('th');
+        gpaTh.className = 'ngpa-gpa-th column text-xs-center';
+        gpaTh.textContent = 'GPA ⇅';
+        gpaTh.title = '點擊依平均 GPA 排序';
+        gpaTh.dataset.sortDir = 'none';
+        gpaTh.addEventListener('click', e => {
           e.stopPropagation();
-          sortTableByGpa(table, th);
+          sortTableByGpa(table, gpaTh);
         });
-        headRow.insertBefore(th, headRow.firstElementChild);
       }
+      if (gpaTh !== headRow.firstElementChild) headRow.insertBefore(gpaTh, headRow.firstElementChild);
 
-      // 最右邊：登入後或一般查詢本來就有「選取 / ⋯」欄時，不重複加並清掉殘留的大綱欄
+      // 最右邊：班級課表登入後雖有「選取」，仍保留獨立的「大綱」欄在最右側（並改用不同圖示區隔）；
+      // 一般查詢若本來就有原生「⋯」課程資訊欄，就不重複加並清掉殘留的大綱欄
+      const isClassSchedule = !!findClassFilterRow();
       const hasNativeInfo = ths.some(th => /^(選取|選擇|Select|Action)$/i.test(th.textContent.trim()))
         || rows.some(tr => [...tr.children].some(td => !ownCell(td) && td.querySelector('button')));
-      if (hasNativeInfo) {
+      if (hasNativeInfo && !isClassSchedule) {
         headRow.querySelectorAll(':scope > .ngpa-info-th').forEach(th => th.remove());
         rows.forEach(tr => tr.querySelectorAll(':scope > .ngpa-info-td').forEach(td => td.remove()));
         return;
       }
       if (!headRow.querySelector('.ngpa-info-th') && !hasCodes) return;
 
+      const wantIcon = hasNativeInfo ? 'description' : 'more_horiz';
       rows.forEach(tr => {
         const code = codeOf(tr) || '';
         let cell = tr.querySelector(':scope > .ngpa-info-td');
-        if (cell && cell.dataset.code === code && cell === tr.lastElementChild && (!code || cell.querySelector('.ngpa-info'))) return;
+        const iconEl = cell && cell.querySelector('.ngpa-info i');
+        const needMove = !cell || cell !== tr.lastElementChild;
+        if (!needMove && cell.dataset.code === code && (!code || (iconEl && iconEl.textContent === wantIcon))) return;
         if (!cell) {
           cell = document.createElement('td');
           cell.className = 'ngpa-info-td';
         }
-        tr.appendChild(cell);   // 沒有課號的列也留一格空白，避免錯位
+        if (needMove) tr.appendChild(cell);   // 沒有課號的列也留一格空白，避免錯位
+        if (cell.dataset.code === code && (!code || (iconEl && iconEl.textContent === wantIcon))) return;
         cell.dataset.code = code;
         cell.innerHTML = '';
         if (!code) return;
         const btn = document.createElement('button');
         btn.type = 'button';
-        // 和一般查詢的「⋯」用同一套 Vuetify 樣式
+        // 和一般查詢用同一套 Vuetify 樣式；與「選取」並存時改用 description 圖示避免混淆
         btn.className = 'ngpa-info v-btn v-btn--flat v-btn--icon theme--light';
         btn.title = '課程資訊 / 課程大綱';
-        btn.innerHTML = '<div class="v-btn__content"><i aria-hidden="true" class="v-icon material-icons theme--light">more_horiz</i></div>';
+        btn.innerHTML = `<div class="v-btn__content"><i aria-hidden="true" class="v-icon material-icons theme--light">${wantIcon}</i></div>`;
         btn.addEventListener('click', e => {
           e.stopPropagation();
           document.dispatchEvent(new CustomEvent('ngpa-open-detail', { detail: code }));
         });
         cell.appendChild(btn);
       });
-      if (!headRow.querySelector('.ngpa-info-th')) {
-        const th = document.createElement('th');
-        th.className = 'ngpa-info-th column text-xs-center';
-        th.textContent = '大綱';
-        headRow.appendChild(th);
+      let infoTh = headRow.querySelector(':scope > .ngpa-info-th');
+      if (!infoTh) {
+        infoTh = document.createElement('th');
+        infoTh.className = 'ngpa-info-th column text-xs-center';
+        infoTh.textContent = '大綱';
       }
+      if (infoTh !== headRow.lastElementChild) headRow.appendChild(infoTh);
     });
   }
 
