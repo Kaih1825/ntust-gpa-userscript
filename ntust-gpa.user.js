@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.7.2
+// @version      4.7.3
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -1222,8 +1222,13 @@
       }
       if (gpaTh !== headRow.firstElementChild) headRow.insertBefore(gpaTh, headRow.firstElementChild);
 
-      // 最右邊：統一在表格最後固定加上「大綱」欄；若系統表頭多出 <th>（如登入後的「選取」卻漏了對應 <td>），
-      // 在「大綱」前補上空白格，確保「大綱」永遠精準對齊表頭而不會錯位塞進「選取」底下
+      // 最右邊：新增的「大綱」欄僅在班級課表出現；
+      // 若系統表頭多出 <th>（如登入後的「選取」卻漏了對應 <td>），在「大綱」前補上空白格確保對齊
+      if (!findClassFilterRow()) {
+        headRow.querySelectorAll(':scope > .ngpa-info-th').forEach(th => th.remove());
+        rows.forEach(tr => tr.querySelectorAll(':scope > .ngpa-info-td, :scope > .ngpa-pad-td').forEach(td => td.remove()));
+        return;
+      }
       const headerCount = ths.reduce((a, th) => a + (th.colSpan || 1), 0);
       rows.forEach(tr => {
         const code = codeOf(tr) || '';
@@ -1264,7 +1269,7 @@
         btn.type = 'button';
         btn.className = 'ngpa-info v-btn v-btn--flat v-btn--icon theme--light';
         btn.title = '課程資訊 / 課程大綱';
-        btn.innerHTML = '<div class="v-btn__content"><i aria-hidden="true" class="v-icon material-icons theme--light">description</i></div>';
+        btn.innerHTML = '<div class="v-btn__content"><i aria-hidden="true" class="v-icon material-icons theme--light">more_horiz</i></div>';
         btn.addEventListener('click', e => {
           e.stopPropagation();
           document.dispatchEvent(new CustomEvent('ngpa-open-detail', { detail: code }));
