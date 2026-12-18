@@ -1,0 +1,930 @@
+// ==UserScript==
+// @name         NTUST 課程查詢 GPA 分佈
+// @namespace    https://github.com/Kaih1825/ntust-gpa-userscript
+// @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
+// @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
+// @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
+// @version      4.2.1
+// @license      MIT
+// @description  打開台科大課程查詢的「課程資訊」時，顯示 myNTUST 歷年成績分佈與平均 GPA；有開 myNTUST 分頁時透過跨分頁通訊免 API Token 取得資料，否則使用官方 API；並在班級課表加上課程資訊按鈕
+// @match        https://querycourse.ntust.edu.tw/*
+// @match        https://myntust.com/*
+// @connect      myntust.com
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @grant        GM_openInTab
+// @grant        GM_registerMenuCommand
+// @grant        GM_addStyle
+// @run-at       document-start
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const SITE = 'https://myntust.com';
+  const API_BASE = SITE + '/api/v1';
+  const IS_MYNTUST = location.hostname === 'myntust.com' || location.hostname.endsWith('.myntust.com');
+  const CACHE_TTL = 7 * 24 * 3600 * 1000;   // 成績資料快取 7 天
+  const GRADES = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D', 'E', 'X'];
+  const CODE_RE = /\b[A-Z]{2,4}\d{5,7}[A-Z]?\b/;
+  const RPC_ACK_TIMEOUT = 1000;
+  const RPC_RES_TIMEOUT = 20000;
+
+  // ---------- 清掉舊版留下的資料 ----------
+  ['sessionJwt', 'debugCanvas', 'debugWebGL', 'debugFp', 'debugNonce', 'debugSig']
+    .forEach(k => GM_deleteValue(k));
+  GM_listValues().filter(k => k.startsWith('c2:')).forEach(k => GM_deleteValue(k));
+
+  // ---------- Token ----------
+  const getToken = () => (GM_getValue('apiToken', '') || '').trim();
+  function askToken() {
+    const t = prompt(
+      '貼上 myNTUST API Token（留空 = 移除）\n' +
+      '申請：從 myNTUST 首頁進入 API 頁面（直接開網址或重新整理會 404），需先驗證信箱與學號',
+      getToken()
+    );
+    if (t === null) return false;
+    if (t.trim()) GM_setValue('apiToken', t.trim()); else GM_deleteValue('apiToken');
+    clearCache();
+    return true;
+  }
+  function clearCache() {
+    GM_listValues().filter(k => k.startsWith('c:')).forEach(k => GM_deleteValue(k));
+  }
+  GM_registerMenuCommand('設定 myNTUST API Token', askToken);
+  GM_registerMenuCommand('清除 GPA 快取', () => { clearCache(); alert('已清除快取'); });
+
+  // ---------- 錯誤 ----------
+  // kind: NO_TOKEN、TOKEN（無效/未驗證）、LIMIT、NET、OTHER
+  class GpaError extends Error {
+    constructor(kind, message) { super(message); this.kind = kind; }
+  }
+
+  // ---------- 官方 API ----------
+  function parseApiResponse(status, text, hasToken) {
+    let body = null;
+    try { body = JSON.parse(text); } catch (e) { /* ignore */ }
+    if (status === 200 && body && body.success) return body;
+    if (status === 404) return null;
+    if (!hasToken && (status === 401 || status === 403)) {
+      throw new GpaError('NO_TOKEN', '尚未設定 API Token');
+    }
+    const code = (body && body.code) || '';
+    if (status === 401 || status === 403) {
+      if (!body && status === 403 && /<html|cloudflare|cf-/i.test(text || '')) {
+        throw new GpaError('OTHER', '被防護機制阻擋（HTTP 403），請開啟 myNTUST 分頁後重試');
+      }
+      const why = code === 'EMAIL_VERIFICATION_REQUIRED' ? '信箱尚未驗證'
+        : code === 'STUDENT_VERIFICATION_REQUIRED' ? '學號尚未驗證（審核中）'
+        : 'Token 無效或已停用';
+      throw new GpaError('TOKEN', why);
+    }
+    if (status === 429) throw new GpaError('LIMIT', 'API 請求太頻繁（每分鐘 120 次、每小時 600 次），稍後再試');
+    throw new GpaError('OTHER', (body && body.message) || ('HTTP ' + status));
+  }
+
+  function gmGet(path) {
+    return new Promise((resolve, reject) => {
+      const token = getToken();
+      if (!token) return reject(new GpaError('NO_TOKEN', '尚未設定 API Token'));
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: API_BASE + path,
+        headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+        timeout: 15000,
+        onload(res) {
+          try { resolve(parseApiResponse(res.status, res.responseText, true)); }
+          catch (e) { reject(e); }
+        },
+        onerror: () => reject(new GpaError('NET', '網路錯誤')),
+        ontimeout: () => reject(new GpaError('NET', '請求逾時')),
+      });
+    });
+  }
+
+  // ---------- 跨分頁通訊（由 myNTUST 分頁免 API 代抓資料）----------
+  const canUseRpc = () => typeof GM_addValueChangeListener === 'function';
+  const removeListener = id => {
+    if (id != null && typeof GM_removeValueChangeListener === 'function') {
+      try { GM_removeValueChangeListener(id); } catch (e) { /* ignore */ }
+    }
+  };
+  const IFRAME_PREFIX = 'ngpa-rpc:';
+
+  function initMyntustIframeHook() {
+    const rpcId = window.name.slice(IFRAME_PREFIX.length);
+    const send = (type, payload) => {
+      try { window.parent.postMessage({ source: 'ngpa-iframe', rpcId, type, ...payload }, SITE); }
+      catch (e) { /* ignore */ }
+    };
+    if (location.pathname.startsWith('/login')) {
+      send('auth', {});
+      return;
+    }
+    const sc = document.createElement('script');
+    sc.textContent = '(' + function (id, site) {
+      var sendMsg = function (type, data) {
+        try { window.parent.postMessage(Object.assign({ source: 'ngpa-iframe', rpcId: id, type: type }, data), site); }
+        catch (e) {}
+      };
+      var handle = function (url, status, text) {
+        if (!url) return;
+        var mCourse = url.match(/\/api\/courses\/([^/?#]+)$/);
+        if (mCourse) {
+          sendMsg('course', { code: decodeURIComponent(mCourse[1]), status: status, text: text });
+          return;
+        }
+        var mGrade = url.match(/\/api\/grades\/([^/?#]+)\/(\d{3,4}[12])(?:[?#]|$)/);
+        if (mGrade) {
+          sendMsg('grade', { code: decodeURIComponent(mGrade[1]), sem: mGrade[2], status: status, text: text });
+        }
+      };
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        this._ngpaUrl = typeof url === 'string' ? url : String(url || '');
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.send = function () {
+        var xhr = this;
+        xhr.addEventListener('load', function () {
+          if (xhr.responseType === '' || xhr.responseType === 'text') {
+            handle(xhr._ngpaUrl, xhr.status, xhr.responseText);
+          }
+        });
+        return origSend.apply(this, arguments);
+      };
+      var origFetch = window.fetch;
+      if (typeof origFetch === 'function') {
+        window.fetch = function (input) {
+          var url = typeof input === 'string' ? input : (input && input.url) || '';
+          return origFetch.apply(this, arguments).then(function (res) {
+            if (/\/api\/(courses|grades)\//.test(url)) {
+              res.clone().text().then(function (text) { handle(url, res.status, text); }).catch(function () {});
+            }
+            return res;
+          });
+        };
+      }
+    } + ')(' + JSON.stringify(rpcId) + ',' + JSON.stringify(SITE) + ');';
+    (document.head || document.documentElement).appendChild(sc);
+    sc.remove();
+  }
+
+  function parseWebGrades(raw) {
+    if (!raw) return null;
+    let g = raw.grades;
+    if (typeof g === 'string') {
+      try { g = JSON.parse(g); } catch (e) { return null; }
+    }
+    if (!g || typeof g !== 'object') return null;
+    const dist = Object.fromEntries(GRADES.map(k => [k, Number(g[k]) || 0]));
+    const total = Number(raw.total) || GRADES.reduce((a, k) => a + dist[k], 0);
+    if (!total) return null;
+    return { grade_distribution: dist, total_students: total, gpa: Number(raw.GPA) };
+  }
+
+  function fetchCourseViaIframe(code) {
+    return new Promise((resolve, reject) => {
+      const rpcId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+      const iframe = document.createElement('iframe');
+      iframe.name = IFRAME_PREFIX + rpcId;
+      iframe.style.cssText = 'position:fixed;width:1px;height:1px;left:-9999px;top:-9999px;opacity:0;pointer-events:none;border:0;';
+
+      let settled = false;
+      let courseDone = false;
+      let expectedSems = [];
+      const lecturerBySem = {};
+      const gradeMap = new Map();
+      const receivedSems = new Set();
+      let mainTimer = null;
+      let settleTimer = null;
+
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(mainTimer);
+        clearTimeout(settleTimer);
+        window.removeEventListener('message', onMsg);
+        iframe.remove();
+        fn(val);
+      };
+
+      const buildResult = () => {
+        const semesters = expectedSems
+          .map(sem => {
+            const g = gradeMap.get(sem);
+            return g ? { ...g, semester: sem, lecturer: lecturerBySem[sem] || '' } : null;
+          })
+          .filter(Boolean)
+          .sort((a, b) => a.semester.localeCompare(b.semester));
+        return { semesters, via: 'web' };
+      };
+
+      const maybeComplete = () => {
+        if (!courseDone) return;
+        if (expectedSems.every(s => receivedSems.has(s))) {
+          finish(resolve, buildResult());
+        }
+      };
+
+      const onMsg = e => {
+        if (e.origin !== SITE) return;
+        const d = e.data;
+        if (!d || d.source !== 'ngpa-iframe' || d.rpcId !== rpcId) return;
+
+        if (d.type === 'auth') {
+          finish(reject, new GpaError('LOGIN', 'myNTUST 尚未登入，請先在 myNTUST 分頁登入後重試'));
+          return;
+        }
+        if (d.type === 'course') {
+          if (d.status === 401 || d.status === 403) {
+            finish(reject, new GpaError('LOGIN', 'myNTUST 尚未登入，請先在 myNTUST 分頁登入後重試'));
+            return;
+          }
+          if (d.status === 404) {
+            finish(resolve, { semesters: [], via: 'web' });
+            return;
+          }
+          let body = null;
+          try { body = JSON.parse(d.text); } catch (err) { /* ignore */ }
+          if (d.status !== 200 || !body || !body.success) {
+            finish(reject, new GpaError('OTHER', (body && body.message) || ('HTTP ' + d.status)));
+            return;
+          }
+          const rows = Array.isArray(body.data) ? body.data : [];
+          rows.forEach(o => {
+            const sem = String(o.semester || '');
+            if (!/^\d{3,4}[12]$/.test(sem)) return;
+            if (!lecturerBySem[sem]) lecturerBySem[sem] = o.lecturer || '';
+          });
+          expectedSems = [...new Set(rows.map(o => String(o.semester || '')).filter(s => /^\d{3,4}[12]$/.test(s)))];
+          courseDone = true;
+          settleTimer = setTimeout(() => finish(resolve, buildResult()), 8000);
+          maybeComplete();
+          return;
+        }
+        if (d.type === 'grade') {
+          if (d.status === 401 || d.status === 403) {
+            finish(reject, new GpaError('LOGIN', 'myNTUST 尚未登入，請先在 myNTUST 分頁登入後重試'));
+            return;
+          }
+          if (d.status === 200) {
+            let body = null;
+            try { body = JSON.parse(d.text); } catch (err) { /* ignore */ }
+            const parsed = parseWebGrades(body);
+            if (parsed) gradeMap.set(d.sem, parsed);
+          }
+          receivedSems.add(d.sem);
+          maybeComplete();
+        }
+      };
+
+      window.addEventListener('message', onMsg);
+      mainTimer = setTimeout(() => {
+        if (courseDone) finish(resolve, buildResult());
+        else finish(reject, new GpaError('NET', 'myNTUST 分頁載入逾時'));
+      }, 20000);
+
+      iframe.src = SITE + '/courses/' + encodeURIComponent(code);
+      (document.body || document.documentElement).appendChild(iframe);
+    });
+  }
+
+  function initMyntustWorker() {
+    if (window !== window.top && window.name.startsWith(IFRAME_PREFIX)) {
+      initMyntustIframeHook();
+      return;
+    }
+    const TAB_ID = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+    const registerTab = () => GM_setValue('b:tab', TAB_ID);
+    const unregisterTab = () => {
+      if (GM_getValue('b:tab', '') === TAB_ID) GM_deleteValue('b:tab');
+    };
+    registerTab();
+    window.addEventListener('focus', registerTab);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') registerTab();
+    });
+    window.addEventListener('pagehide', unregisterTab);
+    window.addEventListener('beforeunload', unregisterTab);
+
+    if (!canUseRpc()) return;
+    let workerChain = Promise.resolve();
+    GM_addValueChangeListener('rpc:req', (name, oldVal, req, remote) => {
+      if (!remote || !req || !req.id || !req.code) return;
+      if (req.target && req.target !== '*' && req.target !== TAB_ID) return;
+      if (req.target === '*') registerTab();
+      GM_setValue('rpc:ack:' + req.id, TAB_ID);
+      const task = workerChain.then(() => fetchCourseViaIframe(req.code));
+      workerChain = task.catch(() => {});
+      task.then(
+        data => GM_setValue('rpc:res:' + req.id, { ok: true, data }),
+        err => GM_setValue('rpc:res:' + req.id, {
+          ok: false,
+          kind: (err && err.kind) || 'OTHER',
+          message: (err && err.message) || '未知錯誤',
+        })
+      );
+    });
+  }
+
+  if (IS_MYNTUST) {
+    initMyntustWorker();
+    return;
+  }
+
+  let rpcSeq = 0;
+  let rpcSendChain = Promise.resolve();
+
+  function rpcCourseOnce(code, target) {
+    return new Promise((resolve, reject) => {
+      const id = (++rpcSeq) + '-' + Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+      const ackKey = 'rpc:ack:' + id;
+      const resKey = 'rpc:res:' + id;
+      let acked = false;
+      let settled = false;
+      let ackTimer = null;
+      let resTimer = null;
+      let ackListener = null;
+      let resListener = null;
+      let releaseAck = null;
+
+      const cleanup = () => {
+        clearTimeout(ackTimer);
+        clearTimeout(resTimer);
+        removeListener(ackListener);
+        removeListener(resListener);
+        GM_deleteValue(ackKey);
+        GM_deleteValue(resKey);
+        if (releaseAck) { releaseAck(); releaseAck = null; }
+      };
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const markAcked = () => {
+        if (acked) return;
+        acked = true;
+        clearTimeout(ackTimer);
+        if (releaseAck) { releaseAck(); releaseAck = null; }
+      };
+
+      ackListener = GM_addValueChangeListener(ackKey, (n, o, v, remote) => {
+        if (remote && v) markAcked();
+      });
+      resListener = GM_addValueChangeListener(resKey, (n, o, res, remote) => {
+        if (!remote || !res) return;
+        markAcked();
+        if (res.ok) done(resolve, res.data);
+        else done(reject, new GpaError(res.kind || 'OTHER', res.message || '未知錯誤'));
+      });
+
+      const prev = rpcSendChain;
+      let nextRelease;
+      rpcSendChain = new Promise(r => { nextRelease = r; });
+      prev.then(() => {
+        if (settled) { nextRelease(); return; }
+        releaseAck = nextRelease;
+        ackTimer = setTimeout(() => {
+          if (!acked) done(reject, new GpaError('RPC_NO_TAB', 'myNTUST 分頁無回應'));
+        }, RPC_ACK_TIMEOUT);
+        resTimer = setTimeout(() => {
+          done(reject, new GpaError('NET', 'myNTUST 分頁請求逾時'));
+        }, RPC_RES_TIMEOUT);
+        GM_setValue('rpc:req', { id, code, target, t: Date.now() });
+      });
+    });
+  }
+
+  let autoBgTab = null;
+  let openingBgTab = null;
+
+  function ensureBackgroundTab() {
+    const existing = GM_getValue('b:tab', '');
+    if (existing) return Promise.resolve(existing);
+    if (typeof GM_openInTab !== 'function' || !canUseRpc()) {
+      return Promise.reject(new GpaError('NO_TOKEN', '無法自動開啟背景分頁，請設定 API Token 或手動開啟 myNTUST'));
+    }
+    if (openingBgTab) return openingBgTab;
+
+    openingBgTab = new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let listener = null;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        removeListener(listener);
+        openingBgTab = null;
+        fn(val);
+      };
+      listener = GM_addValueChangeListener('b:tab', (n, o, v, remote) => {
+        if (remote && v) done(resolve, v);
+      });
+      timer = setTimeout(() => {
+        done(reject, new GpaError('NO_TOKEN', '背景開啟 myNTUST 分頁逾時，請手動開啟並登入 myNTUST'));
+      }, 10000);
+
+      const openingLock = GM_getValue('b:opening', 0);
+      const alreadyHasBg = (autoBgTab && !autoBgTab.closed) || (Date.now() - openingLock < 10000);
+      if (!alreadyHasBg) {
+        GM_setValue('b:opening', Date.now());
+        autoBgTab = GM_openInTab(SITE + '/', { active: false, insert: true });
+        if (autoBgTab) {
+          autoBgTab.onclose = () => { autoBgTab = null; };
+        }
+      }
+      const now = GM_getValue('b:tab', '');
+      if (now) done(resolve, now);
+    });
+    return openingBgTab;
+  }
+
+  async function rpcGetCourse(code) {
+    const target = canUseRpc() ? GM_getValue('b:tab', '') : '';
+    if (!target) throw new GpaError('RPC_NO_TAB', '未開啟 myNTUST 分頁');
+    try {
+      return await rpcCourseOnce(code, target);
+    } catch (e) {
+      if (e.kind !== 'RPC_NO_TAB') throw e;
+      try {
+        return await rpcCourseOnce(code, '*');
+      } catch (e2) {
+        if (e2.kind === 'RPC_NO_TAB' && GM_getValue('b:tab', '') === target) {
+          GM_deleteValue('b:tab');
+        }
+        throw e2;
+      }
+    }
+  }
+
+  function parseGrades(resp) {
+    const d = resp && resp.data;
+    const g = d && d.grade_distribution;
+    if (!g) return null;
+    const dist = Object.fromEntries(GRADES.map(k => [k, Number(g[k]) || 0]));
+    const total = Number(d.total_students) || GRADES.reduce((a, k) => a + dist[k], 0);
+    if (!total) return null;
+    return { grade_distribution: dist, total_students: total, gpa: Number(d.gpa) };
+  }
+
+  async function fetchHistoryViaApi(code) {
+    const course = await gmGet('/courses/' + encodeURIComponent(code));
+    const lecturerBySem = {};
+    ((course && course.data) || []).forEach(o => { lecturerBySem[String(o.semester)] = o.lecturer || ''; });
+    const sems = ((course && course.summary && course.summary.available_semesters) || Object.keys(lecturerBySem))
+      .map(String).filter(s => /^\d{3,4}[12]$/.test(s));
+    const results = await Promise.all(sems.map(sem =>
+      gmGet('/grades/' + encodeURIComponent(code) + '/' + sem)
+        .then(parseGrades)
+        .catch(e => { if (e.kind !== 'OTHER' && e.kind !== 'NET') throw e; return null; })
+        .then(g => g && { ...g, semester: sem, lecturer: lecturerBySem[sem] || '' })
+    ));
+    return {
+      semesters: results.filter(Boolean).sort((a, b) => a.semester.localeCompare(b.semester)),
+      via: 'api',
+    };
+  }
+
+  function getCachedHistory(code) {
+    const cached = GM_getValue('c:' + code, null);
+    return (cached && cached.v === 2 && Date.now() - cached.t < CACHE_TTL) ? cached.d : null;
+  }
+
+  async function getHistory(code) {
+    const cached = getCachedHistory(code);
+    if (cached) return cached;
+
+    const key = 'c:' + code;
+
+    let d = null;
+    try {
+      d = await rpcGetCourse(code);
+    } catch (e) {
+      if (e.kind === 'RPC_NO_TAB') {
+        if (getToken()) {
+          d = await fetchHistoryViaApi(code);
+        } else {
+          await ensureBackgroundTab();
+          d = await rpcGetCourse(code);
+        }
+      } else if (e.kind === 'LOGIN' && getToken()) {
+        d = await fetchHistoryViaApi(code);
+      } else {
+        throw e;
+      }
+    }
+    GM_setValue(key, { v: 2, t: Date.now(), d });
+    return d;
+  }
+
+  // ---------- 計算 ----------
+  function aggregate(list) {
+    const dist = Object.fromEntries(GRADES.map(g => [g, 0]));
+    let total = 0, wsum = 0;
+    list.forEach(s => {
+      GRADES.forEach(g => { dist[g] += s.grade_distribution[g] || 0; });
+      total += s.total_students;
+      wsum += s.gpa * s.total_students;
+    });
+    return { dist, total, gpa: total ? wsum / total : null };
+  }
+
+  function gpaColor(g) {
+    if (g == null || !Number.isFinite(g)) return '#9e9e9e';
+    if (g >= 4.0) return '#2e7d32';
+    if (g >= 3.7) return '#558b2f';
+    if (g >= 3.3) return '#f9a825';
+    if (g >= 3.0) return '#ef6c00';
+    return '#c62828';
+  }
+  const fmtGpa = g => (g == null || !Number.isFinite(g) ? '—' : g.toFixed(2));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtSem = s => (s.length >= 4 ? s.slice(0, -1) + '-' + s.slice(-1) : s);
+
+  // ---------- 圖表 (SVG) ----------
+  function barChart(dist, total) {
+    const W = 520, H = 170, padL = 30, padB = 22, padT = 16;
+    const max = Math.max(1, ...GRADES.map(g => dist[g]));
+    const bw = (W - padL) / GRADES.length;
+    let s = `<svg viewBox="0 0 ${W} ${H}" class="ngpa-svg" role="img" aria-label="成績分佈">`;
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (H - padT - padB) * (1 - i / 4);
+      s += `<line x1="${padL}" x2="${W}" y1="${y}" y2="${y}" stroke="#e0e0e0"/>`;
+      s += `<text x="${padL - 4}" y="${y + 3}" text-anchor="end" class="ngpa-axis">${Math.round(max * i / 4)}</text>`;
+    }
+    GRADES.forEach((g, i) => {
+      const v = dist[g];
+      const h = (H - padT - padB) * v / max;
+      const x = padL + i * bw + bw * 0.15;
+      const y = H - padB - h;
+      const pct = total ? (v / total * 100).toFixed(1) : 0;
+      const col = g.startsWith('A') ? '#2e7d32' : g.startsWith('B') ? '#1976d2' : g.startsWith('C') ? '#f9a825' : '#c62828';
+      s += `<rect x="${x}" y="${y}" width="${bw * 0.7}" height="${h}" fill="${col}" rx="2"><title>${g}: ${v} 人 (${pct}%)</title></rect>`;
+      if (v) s += `<text x="${x + bw * 0.35}" y="${y - 3}" text-anchor="middle" class="ngpa-val">${v}</text>`;
+      s += `<text x="${x + bw * 0.35}" y="${H - 6}" text-anchor="middle" class="ngpa-axis">${g}</text>`;
+    });
+    return s + '</svg>';
+  }
+
+  function trendChart(sems) {
+    sems = sems.filter(s => Number.isFinite(s.gpa));
+    if (sems.length < 2) return '';
+    const W = 520, H = 120, padL = 50, padR = 24, padT = 16, padB = 22;
+    const vals = sems.map(s => s.gpa);
+    const lo = Math.max(0, Math.floor((Math.min(...vals) - 0.2) * 10) / 10);
+    const hi = Math.min(4.3, Math.ceil((Math.max(...vals) + 0.1) * 10) / 10);
+    const X = i => padL + (W - padL - padR) * (i / (sems.length - 1));
+    const Y = v => padT + (H - padT - padB) * (1 - (v - lo) / ((hi - lo) || 1));
+    let s = `<svg viewBox="0 0 ${W} ${H}" class="ngpa-svg" role="img" aria-label="GPA 趨勢">`;
+    [lo, (lo + hi) / 2, hi].forEach(v => {
+      s += `<line x1="${padL}" x2="${W - padR}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e0e0e0"/>`;
+      s += `<text x="${padL - 4}" y="${Y(v) + 3}" text-anchor="end" class="ngpa-axis">${v.toFixed(1)}</text>`;
+    });
+    s += `<polyline fill="none" stroke="#1976d2" stroke-width="2" points="${sems.map((x, i) => X(i) + ',' + Y(x.gpa)).join(' ')}"/>`;
+    sems.forEach((x, i) => {
+      s += `<circle cx="${X(i)}" cy="${Y(x.gpa)}" r="4" fill="${gpaColor(x.gpa)}"><title>${fmtSem(x.semester)}：GPA ${x.gpa.toFixed(2)}（${x.total_students} 人）</title></circle>`;
+      s += `<text x="${X(i)}" y="${Y(x.gpa) - 7}" text-anchor="middle" class="ngpa-val">${x.gpa.toFixed(2)}</text>`;
+      s += `<text x="${X(i)}" y="${H - 6}" text-anchor="middle" class="ngpa-axis">${fmtSem(x.semester)}</text>`;
+    });
+    return s + '</svg>';
+  }
+
+  // ---------- 在 myNTUST 查看（小視窗，由 myNTUST 網站自己顯示）----------
+  function openMyntust(code) {
+    const w = Math.min(1100, screen.availWidth - 80);
+    const h = Math.min(900, screen.availHeight - 80);
+    const left = Math.max(0, screen.availWidth - w - 20);
+    window.open(SITE + '/courses/' + encodeURIComponent(code), 'ntust-gpa-myntust',
+      `width=${w},height=${h},left=${left},top=40`);
+  }
+  const viewBtn = '<button type="button" class="ngpa-btn ngpa-view">在 myNTUST 查看 ↗</button>';
+
+  // ---------- 面板 ----------
+  function errorHtml(err) {
+    switch (err && err.kind) {
+      case 'NO_TOKEN':
+        return `<div class="ngpa-msg">尚未設定 API Token，且未開啟已登入的 myNTUST 分頁（免 API 模式需先開啟並登入 myNTUST）。</div>
+          <div class="ngpa-actions">${viewBtn}<button type="button" class="ngpa-btn ngpa-settoken">設定 API Token</button><button type="button" class="ngpa-btn ngpa-retry">重試</button></div>`;
+      case 'LOGIN':
+        return `<div class="ngpa-msg">${esc(err.message)}</div>
+          <div class="ngpa-actions">${viewBtn}<button type="button" class="ngpa-btn ngpa-retry">重試</button><button type="button" class="ngpa-btn ngpa-settoken">改用 API Token</button></div>`;
+      case 'TOKEN':
+        return `<div class="ngpa-msg">API Token 無法使用：${esc(err.message)}。</div>
+          <div class="ngpa-actions">${viewBtn}<button type="button" class="ngpa-btn ngpa-settoken">重新設定 Token</button></div>`;
+      case 'LIMIT':
+        return `<div class="ngpa-msg">${esc(err.message)}</div><div class="ngpa-actions">${viewBtn}</div>`;
+      default:
+        return `<div class="ngpa-msg">載入失敗：${esc(err && err.message)}</div>
+          <div class="ngpa-actions"><button type="button" class="ngpa-btn ngpa-retry">重試</button>${viewBtn}</div>`;
+    }
+  }
+
+  function wire(el, code) {
+    el.querySelectorAll('.ngpa-view').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); openMyntust(code); }));
+    el.querySelectorAll('.ngpa-retry').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); renderPanel(el, code); }));
+    el.querySelectorAll('.ngpa-settoken').forEach(b => b.addEventListener('click', e => {
+      e.stopPropagation();
+      if (askToken()) renderPanel(el, code);
+    }));
+  }
+
+  function renderPanel(el, code) {
+    el.innerHTML = `<div class="ngpa-msg">載入 ${esc(code)} 歷年成績中…</div>`;
+    getHistory(code).then(h => {
+      if (!h.semesters.length) {
+        el.innerHTML = `<div class="ngpa-msg">myNTUST 尚無 ${esc(code)} 的成績資料</div><div class="ngpa-actions">${viewBtn}</div>`;
+        wire(el, code);
+        return;
+      }
+      const all = aggregate(h.semesters);
+      const views = [{ key: 'all', label: '全部合計', dist: all.dist, total: all.total, gpa: all.gpa }]
+        .concat(h.semesters.slice().reverse().map(s => ({
+          key: s.semester, label: fmtSem(s.semester), dist: s.grade_distribution,
+          total: s.total_students, gpa: s.gpa, lecturer: s.lecturer,
+        })));
+      el.innerHTML = `
+        <div class="ngpa-head">
+          <span class="ngpa-title">歷年成績分佈</span>
+          <span class="ngpa-big" style="background:${gpaColor(all.gpa)}">平均 GPA ${fmtGpa(all.gpa)}</span>
+          <span class="ngpa-sub">${h.semesters.length} 個學期・共 ${all.total} 人（依人數加權）</span>
+        </div>
+        <div class="ngpa-chips">${views.map((v, i) =>
+          `<button type="button" class="ngpa-chip${i === 0 ? ' on' : ''}" data-k="${esc(v.key)}">${esc(v.label)} <b style="color:${gpaColor(v.gpa)}">${fmtGpa(v.gpa)}</b></button>`
+        ).join('')}</div>
+        <div class="ngpa-detail"></div>
+        ${h.semesters.length > 1 ? '<div class="ngpa-title2">GPA 趨勢</div>' + trendChart(h.semesters) : ''}
+        <div class="ngpa-foot">資料來源：${h.via === 'web' ? 'myNTUST（免 API 跨分頁）' : 'myNTUST 官方 API'}・${viewBtn}</div>`;
+      const detail = el.querySelector('.ngpa-detail');
+      const show = v => {
+        detail.innerHTML = `<div class="ngpa-sub">${esc(v.label)}${v.lecturer ? '・' + esc(v.lecturer) : ''}・GPA <b>${fmtGpa(v.gpa)}</b>・${v.total} 人</div>` + barChart(v.dist, v.total);
+      };
+      show(views[0]);
+      el.querySelectorAll('.ngpa-chip').forEach(b => b.addEventListener('click', e => {
+        e.stopPropagation();
+        el.querySelectorAll('.ngpa-chip').forEach(x => x.classList.toggle('on', x === b));
+        show(views.find(v => v.key === b.dataset.k));
+      }));
+      wire(el, code);
+    }).catch(err => {
+      el.innerHTML = errorHtml(err);
+      wire(el, code);
+    });
+  }
+
+  // ---------- 班級課表：最右邊加上「課程資訊」按鈕 ----------
+  // 注入頁面腳本，呼叫課程查詢網站原本的 Vuex action 打開同一個「課程資訊」對話框
+  (function injectBridge() {
+    const sc = document.createElement('script');
+    sc.textContent = '(' + function () {
+      document.addEventListener('ngpa-open-detail', function (e) {
+        var code = String(e.detail || '');
+        var app = document.querySelector('#app');
+        var vm = app && app.__vue__;
+        if (!vm || !vm.$store) { alert('找不到課程資訊元件'); return; }
+        var st = vm.$store;
+        var item = (st.state.info || []).find(function (i) { return i.CourseNo === code; });
+        st.dispatch('queryDetial', { courseNo: code, Semester: (item && item.Semester) || st.state.select_semester });
+      });
+    } + ')();';
+    (document.head || document.documentElement).appendChild(sc);
+    sc.remove();
+  })();
+
+  // 「無資料」之類只有一格 colspan 的列
+  const isEmptyRow = tr => [...tr.children].some(td => td.colSpan > 1);
+  const ownCell = el => ['ngpa-info-td', 'ngpa-info-th', 'ngpa-gpa-td', 'ngpa-gpa-th']
+    .some(c => el.classList.contains(c));
+
+  function showGpaResult(cell, code, h) {
+    cell.innerHTML = '';
+    if (!h || !h.semesters.length) {
+      const span = document.createElement('span');
+      span.className = 'ngpa-gpa-none';
+      span.textContent = '無資料';
+      span.title = 'myNTUST 尚無成績資料';
+      cell.appendChild(span);
+      return;
+    }
+    const all = aggregate(h.semesters);
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = 'ngpa-gpa-val';
+    pill.style.background = gpaColor(all.gpa);
+    pill.textContent = fmtGpa(all.gpa);
+    pill.title = `平均 GPA ${fmtGpa(all.gpa)}（${h.semesters.length} 學期・共 ${all.total} 人），點擊查看詳情`;
+    pill.addEventListener('click', e => {
+      e.stopPropagation();
+      document.dispatchEvent(new CustomEvent('ngpa-open-detail', { detail: code }));
+    });
+    cell.appendChild(pill);
+  }
+
+  function renderGpaCell(cell, code) {
+    cell.dataset.code = code;
+    cell.innerHTML = '';
+    if (!code) return;
+    const cached = getCachedHistory(code);
+    if (cached) {
+      showGpaResult(cell, code, cached);
+      return;
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ngpa-gpa-btn';
+    btn.textContent = 'GPA';
+    btn.title = `查詢 ${code} 平均 GPA`;
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.textContent = '…';
+      getHistory(code).then(h => {
+        showGpaResult(cell, code, h);
+      }).catch(err => {
+        btn.disabled = false;
+        btn.classList.add('err');
+        btn.textContent = err && err.kind === 'LOGIN' ? '未登入' : '重試';
+        btn.title = (err && err.message) || '查詢失敗，點擊重試';
+      });
+    });
+    cell.appendChild(btn);
+  }
+
+  function processTables() {
+    document.querySelectorAll('main table').forEach(table => {
+      const headRow = table.querySelector('thead tr');
+      if (!headRow) return;
+      const ths = [...headRow.children].filter(th => !ownCell(th));
+      const codeIdx = ths.findIndex(th => /課程代碼|Course\s*(No|Code)/i.test(th.textContent));
+      if (codeIdx < 0) return;
+
+      const rows = [...table.querySelectorAll('tbody > tr')].filter(tr => !isEmptyRow(tr));
+      const codeOf = tr => {
+        const tds = [...tr.children].filter(td => !ownCell(td));
+        return tds[codeIdx] && (tds[codeIdx].textContent.trim().match(CODE_RE) || [])[0];
+      };
+      const hasCodes = rows.some(codeOf);
+      if (!headRow.querySelector('.ngpa-gpa-th') && !hasCodes) return;
+
+      // 最左邊：GPA 查詢按鈕 / 平均 GPA
+      rows.forEach(tr => {
+        const code = codeOf(tr) || '';
+        let gpaCell = tr.querySelector(':scope > .ngpa-gpa-td');
+        const needRender = !gpaCell || gpaCell.dataset.code !== code;
+        if (!gpaCell) {
+          gpaCell = document.createElement('td');
+          gpaCell.className = 'ngpa-gpa-td';
+        }
+        if (gpaCell !== tr.firstElementChild) tr.insertBefore(gpaCell, tr.firstElementChild);
+        if (needRender) renderGpaCell(gpaCell, code);
+      });
+      if (!headRow.querySelector('.ngpa-gpa-th')) {
+        const th = document.createElement('th');
+        th.className = 'ngpa-gpa-th column text-xs-center';
+        th.textContent = 'GPA';
+        headRow.insertBefore(th, headRow.firstElementChild);
+      }
+
+      // 最右邊：一般查詢本來就有「⋯」按鈕，就不重複加
+      if (rows.some(tr => tr.querySelector('button:not(.ngpa-info):not(.ngpa-gpa-btn):not(.ngpa-gpa-val)'))) return;
+      if (!headRow.querySelector('.ngpa-info-th') && !hasCodes) return;
+
+      rows.forEach(tr => {
+        const code = codeOf(tr) || '';
+        let cell = tr.querySelector(':scope > .ngpa-info-td');
+        if (cell && cell.dataset.code === code && cell === tr.lastElementChild) return;
+        if (!cell) {
+          cell = document.createElement('td');
+          cell.className = 'ngpa-info-td';
+        }
+        tr.appendChild(cell);   // 沒有課號的列也留一格空白，避免錯位
+        cell.dataset.code = code;
+        cell.innerHTML = '';
+        if (!code) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        // 和一般查詢的「⋯」用同一套 Vuetify 樣式
+        btn.className = 'ngpa-info v-btn v-btn--flat v-btn--icon theme--light';
+        btn.title = '課程資訊 / 課程大綱';
+        btn.innerHTML = '<div class="v-btn__content"><i aria-hidden="true" class="v-icon material-icons theme--light">more_horiz</i></div>';
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          document.dispatchEvent(new CustomEvent('ngpa-open-detail', { detail: code }));
+        });
+        cell.appendChild(btn);
+      });
+      if (!headRow.querySelector('.ngpa-info-th')) {
+        const th = document.createElement('th');
+        th.className = 'ngpa-info-th column text-xs-center';
+        th.textContent = '大綱';
+        headRow.appendChild(th);
+      }
+    });
+  }
+
+  // ---------- 課程資訊對話框：打開時才查詢 ----------
+  function processDialogs() {
+    document.querySelectorAll('.v-dialog--active').forEach(dlg => {
+      const headline = dlg.querySelector('.headline');
+      if (!headline || !/課程資訊|Course\s*Info/i.test(headline.textContent)) return;
+      let code = null;
+      dlg.querySelectorAll('h3').forEach(h3 => {
+        if (!code && /課程代碼|Course\s*(No|Code)/i.test(h3.textContent)) {
+          const m = h3.parentElement.textContent.replace(h3.textContent, '').match(CODE_RE);
+          if (m) code = m[0];
+        }
+      });
+      if (!code) {
+        const m = dlg.textContent.match(CODE_RE);
+        if (m) code = m[0];
+      }
+      if (!code) return;
+      let box = dlg.querySelector('.ngpa-dlgbox');
+      if (box && box.dataset.code === code) return;
+      if (!box) {
+        box = document.createElement('div');
+        box.className = 'ngpa-dlgbox';
+        const container = dlg.querySelector('.container') || dlg.querySelector('.v-card');
+        container.parentElement.insertBefore(box, container);
+      }
+      box.dataset.code = code;
+      box.innerHTML = '<div class="ngpa-panel"></div>';
+      renderPanel(box.firstChild, code);
+    });
+  }
+
+  // ---------- 啟動 ----------
+  function startQueryCourse() {
+    (function injectBridge() {
+      const sc = document.createElement('script');
+      sc.textContent = '(' + function () {
+        document.addEventListener('ngpa-open-detail', function (e) {
+          var code = String(e.detail || '');
+          var app = document.querySelector('#app');
+          var vm = app && app.__vue__;
+          if (!vm || !vm.$store) { alert('找不到課程資訊元件'); return; }
+          var st = vm.$store;
+          var item = (st.state.info || []).find(function (i) { return i.CourseNo === code; });
+          st.dispatch('queryDetial', { courseNo: code, Semester: (item && item.Semester) || st.state.select_semester });
+        });
+      } + ')();';
+      (document.head || document.documentElement).appendChild(sc);
+      sc.remove();
+    })();
+
+    GM_addStyle(`
+      .ngpa-info-th, .ngpa-gpa-th { white-space: nowrap; }
+      .ngpa-info-td { padding: 0 5px !important; }
+      .ngpa-gpa-td { padding: 0 6px !important; text-align: center; white-space: nowrap; }
+      .ngpa-gpa-btn { border: 1px solid #b0bec5; color: #546e7a; background: #fafafa; border-radius: 12px; padding: 2px 9px; font-size: 11px; font-weight: 500; cursor: pointer; line-height: 1.5; transition: background .15s, border-color .15s, color .15s; }
+      .ngpa-gpa-btn:hover:not(:disabled) { border-color: #1976d2; color: #1976d2; background: #e3f2fd; }
+      .ngpa-gpa-btn:disabled { opacity: .6; cursor: default; }
+      .ngpa-gpa-btn.err { border-color: #ef9a9a; color: #c62828; background: #ffebee; }
+      .ngpa-gpa-val { border: 0; color: #fff; border-radius: 12px; padding: 2px 9px; font-size: 12px; font-weight: 700; cursor: pointer; line-height: 1.5; }
+      .ngpa-gpa-val:hover { filter: brightness(.92); }
+      .ngpa-gpa-none { color: #9e9e9e; font-size: 11px; }
+      .ngpa-dlgbox { margin: 8px 16px 16px; padding: 12px 16px; background: #fafafa; border: 1px solid #e0e0e0; border-radius: 6px; }
+      .ngpa-panel { font-family: system-ui, sans-serif; color: #212121; }
+      .ngpa-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+      .ngpa-title { font-size: 16px; font-weight: 700; }
+      .ngpa-title2 { font-size: 13px; font-weight: 700; margin-top: 10px; color: #424242; }
+      .ngpa-big { color: #fff; padding: 2px 10px; border-radius: 12px; font-weight: 700; font-size: 14px; }
+      .ngpa-sub { font-size: 12px; color: #616161; margin: 4px 0; }
+      .ngpa-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+      .ngpa-chip { border: 1px solid #bdbdbd; background: #fff; border-radius: 14px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+      .ngpa-chip.on { border-color: #1976d2; background: #e3f2fd; }
+      .ngpa-svg { width: 100%; max-width: 560px; display: block; }
+      .ngpa-axis { font-size: 10px; fill: #757575; }
+      .ngpa-val { font-size: 10px; fill: #424242; font-weight: 600; }
+      .ngpa-msg { font-size: 13px; color: #616161; padding: 6px 0; line-height: 1.7; }
+      .ngpa-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+      .ngpa-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 16px; padding: 4px 14px; font-size: 13px; cursor: pointer; }
+      .ngpa-btn:hover { background: #e3f2fd; }
+      .ngpa-foot { font-size: 11px; color: #9e9e9e; margin-top: 8px; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+      .ngpa-foot .ngpa-btn { font-size: 11px; padding: 2px 10px; }
+    `);
+
+    let scheduled = false;
+    const tick = () => {
+      scheduled = false;
+      try { processTables(); processDialogs(); } catch (e) { console.error('[NTUST GPA]', e); }
+    };
+    new MutationObserver(() => {
+      if (!scheduled) { scheduled = true; setTimeout(tick, 50); }
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    tick();
+  }
+
+  if (document.readyState !== 'loading' && document.body) startQueryCourse();
+  else document.addEventListener('DOMContentLoaded', startQueryCourse, { once: true });
+})();
