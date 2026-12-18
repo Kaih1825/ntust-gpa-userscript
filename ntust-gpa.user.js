@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.6.1
+// @version      4.6.2
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -1185,14 +1185,14 @@
         headRow.insertBefore(th, headRow.firstElementChild);
       }
 
-      // 最右邊：一般查詢本來就有「⋯」按鈕，就不重複加
-      if (rows.some(tr => tr.querySelector('button:not(.ngpa-info):not(.ngpa-gpa-btn):not(.ngpa-gpa-val):not(.ngpa-gpa-none)'))) return;
+      // 最右邊：一般查詢本來就有「⋯」按鈕，就不重複加（僅檢查非本腳本建立的欄位）
+      if (rows.some(tr => [...tr.children].some(td => !ownCell(td) && td.querySelector('button')))) return;
       if (!headRow.querySelector('.ngpa-info-th') && !hasCodes) return;
 
       rows.forEach(tr => {
         const code = codeOf(tr) || '';
         let cell = tr.querySelector(':scope > .ngpa-info-td');
-        if (cell && cell.dataset.code === code && cell === tr.lastElementChild) return;
+        if (cell && cell.dataset.code === code && cell === tr.lastElementChild && (!code || cell.querySelector('.ngpa-info'))) return;
         if (!cell) {
           cell = document.createElement('td');
           cell.className = 'ngpa-info-td';
