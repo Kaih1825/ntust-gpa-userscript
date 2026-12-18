@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.6.0
+// @version      4.6.1
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -32,7 +32,7 @@
   const CACHE_TTL = 7 * 24 * 3600 * 1000;   // 成績資料快取 7 天
   const EMPTY_CACHE_TTL = 24 * 3600 * 1000; // 無資料快取 1 天
   const GRADES = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-', 'D', 'E', 'X'];
-  const CODE_RE = /\b[A-Z]{2,4}\d{5,7}[A-Z]?\b/;
+  const CODE_RE = /\b(?:[A-Z]{2,4}|\d[A-Z])[0-9G]\d[0-9A-Z]{2}\d{2,3}[A-Z]?\b/;
   const RPC_ACK_TIMEOUT = 1000;
   const RPC_RES_TIMEOUT = 28000;
   const IFRAME_MAIN_TIMEOUT = 22000;
@@ -1059,11 +1059,11 @@
         btn.textContent = '停止中…';
         return;
       }
-      const cells = [...table.querySelectorAll('tbody > tr > .ngpa-gpa-td')]
-        .filter(td => td.dataset.code && !getCachedHistory(td.dataset.code));
-      const codes = [...new Set(cells.map(td => td.dataset.code))];
+      const allCoded = [...table.querySelectorAll('tbody > tr > .ngpa-gpa-td')]
+        .filter(td => td.dataset.code);
+      const codes = [...new Set(allCoded.filter(td => !getCachedHistory(td.dataset.code)).map(td => td.dataset.code))];
       if (!codes.length) {
-        status.textContent = '已快取';
+        status.textContent = allCoded.length ? '已快取' : '無課號';
         return;
       }
       running = true;
@@ -1119,6 +1119,10 @@
         wrap.innerHTML = '<button type="button" class="ngpa-batch-btn">整頁GPA</button><span class="ngpa-batch-status"></span>';
         presetBar.insertBefore(wrap, presetBar.firstChild);
         bindBatchControls(wrap, () => wrap._ngpaTable);
+      }
+      if (wrap._ngpaTable !== table) {
+        const stEl = wrap.querySelector('.ngpa-batch-status');
+        if (stEl) stEl.textContent = '';
       }
       wrap._ngpaTable = table;
       wrap.hidden = false;
@@ -1182,7 +1186,7 @@
       }
 
       // 最右邊：一般查詢本來就有「⋯」按鈕，就不重複加
-      if (rows.some(tr => tr.querySelector('button:not(.ngpa-info):not(.ngpa-gpa-btn):not(.ngpa-gpa-val)'))) return;
+      if (rows.some(tr => tr.querySelector('button:not(.ngpa-info):not(.ngpa-gpa-btn):not(.ngpa-gpa-val):not(.ngpa-gpa-none)'))) return;
       if (!headRow.querySelector('.ngpa-info-th') && !hasCodes) return;
 
       rows.forEach(tr => {
