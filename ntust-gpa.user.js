@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.6.2
+// @version      4.6.3
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -1067,6 +1067,7 @@
         return;
       }
       running = true;
+      wrap._ngpaRunning = true;
       cancelFlag = false;
       btn.textContent = '停止';
       let done = 0;
@@ -1099,6 +1100,7 @@
         if (!cancelFlag && i < codes.length - 1) await sleep(250);
       }
       running = false;
+      wrap._ngpaRunning = false;
       btn.textContent = '整頁GPA';
       if (errMsg) status.textContent = errMsg;
       else if (cancelFlag) status.textContent = `已停 ${done}/${codes.length}`;
@@ -1131,7 +1133,10 @@
     }
 
     let bar = table.previousElementSibling;
-    if (bar && bar.classList.contains('ngpa-toolbar')) return bar;
+    if (bar && bar.classList.contains('ngpa-toolbar')) {
+      if (bar.hidden) bar.hidden = false;
+      return bar;
+    }
     bar = document.createElement('div');
     bar.className = 'ngpa-toolbar';
     bar.innerHTML = `
@@ -1142,6 +1147,24 @@
     return bar;
   }
 
+  function hideTableToolbar(table) {
+    const found = findClassFilterRow();
+    const presetBar = found && found.row.nextElementSibling;
+    if (presetBar && presetBar.classList.contains('ngpa-preset-bar')) {
+      const wrap = presetBar.querySelector('.ngpa-batch-wrap');
+      if (wrap && !wrap._ngpaRunning && !wrap.hidden) {
+        wrap.hidden = true;
+        const stEl = wrap.querySelector('.ngpa-batch-status');
+        if (stEl) stEl.textContent = '';
+        updatePresetBarVisibility(presetBar);
+      }
+    }
+    const bar = table.previousElementSibling;
+    if (bar && bar.classList.contains('ngpa-toolbar') && !bar._ngpaRunning && !bar.hidden) {
+      bar.hidden = true;
+    }
+  }
+
   function processTables() {
     document.querySelectorAll('main table').forEach(table => {
       const headRow = table.querySelector('thead tr');
@@ -1150,13 +1173,26 @@
       const codeIdx = ths.findIndex(th => /課程代碼|Course\s*(No|Code)/i.test(th.textContent));
       if (codeIdx < 0) return;
 
-      const rows = [...table.querySelectorAll('tbody > tr')].filter(tr => !isEmptyRow(tr));
+      const allRows = [...table.querySelectorAll('tbody > tr')];
+      // Vue 重用列變成「無資料」colspan 列時，清掉殘留的 GPA 與大綱欄
+      allRows.forEach(tr => {
+        if (isEmptyRow(tr)) {
+          tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td').forEach(td => td.remove());
+        }
+      });
+      const rows = allRows.filter(tr => !isEmptyRow(tr));
       const codeOf = tr => {
         const tds = [...tr.children].filter(td => !ownCell(td));
         return tds[codeIdx] && (tds[codeIdx].textContent.trim().match(CODE_RE) || [])[0];
       };
       const hasCodes = rows.some(codeOf);
-      if (!headRow.querySelector('.ngpa-gpa-th') && !hasCodes) return;
+      if (!hasCodes) {
+        // 沒有任何課程時，清掉殘留的 GPA / 大綱表頭與「整頁GPA」按鈕
+        headRow.querySelectorAll(':scope > .ngpa-gpa-th, :scope > .ngpa-info-th').forEach(th => th.remove());
+        rows.forEach(tr => tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td').forEach(td => td.remove()));
+        hideTableToolbar(table);
+        return;
+      }
 
       // 最左邊：GPA 查詢按鈕 / 平均 GPA
       rows.forEach(tr => {
