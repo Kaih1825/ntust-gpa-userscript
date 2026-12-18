@@ -4,9 +4,9 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.3.2
+// @version      4.4.0
 // @license      MIT
-// @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換，並在班級課表補上課程資訊按鈕
+// @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
 // @match        https://myntust.com/*
 // @connect      myntust.com
@@ -1195,6 +1195,271 @@
     });
   }
 
+  // ---------- 班級課表：記憶與一鍵帶入（排除學期） ----------
+  const PRESET_KEY = 'classPreset';
+  const PRESET_FIELDS = [
+    { key: 'college', label: '學院' },
+    { key: 'dept', label: '系別' },
+    { key: 'period', label: '學制' },
+    { key: 'grade', label: '年級' },
+  ];
+  const normText = s => String(s || '').replace(/\s+/g, ' ').trim();
+
+  function getSavedPreset() {
+    const p = GM_getValue(PRESET_KEY, null);
+    if (!p || typeof p !== 'object') return null;
+    const cleaned = {
+      college: normText(p.college),
+      dept: normText(p.dept),
+      period: normText(p.period),
+      grade: normText(p.grade),
+    };
+    return cleaned.college ? cleaned : null;
+  }
+
+  function formatPresetLabel(p) {
+    const shortParts = [p.dept, p.period, p.grade].filter(Boolean);
+    return shortParts.length ? shortParts.join('・') : p.college;
+  }
+
+  function formatPresetFull(p) {
+    return [p.college, p.dept, p.period, p.grade].filter(Boolean).join(' / ');
+  }
+
+  function getComboByLabel(row, labelText) {
+    const combos = [...row.querySelectorAll('[role="combobox"].v-select')];
+    for (const c of combos) {
+      const input = c.querySelector('input[aria-label]');
+      if (input && normText(input.getAttribute('aria-label')) === labelText) return c;
+      const lbl = c.querySelector('label.v-label');
+      if (lbl && normText(lbl.textContent) === labelText) return c;
+    }
+    return null;
+  }
+
+  function getPresetCombos(row) {
+    const out = {};
+    for (const f of PRESET_FIELDS) {
+      const c = getComboByLabel(row, f.label);
+      if (!c) return null;
+      out[f.key] = c;
+    }
+    return out;
+  }
+
+  function findClassFilterRow() {
+    const rows = document.querySelectorAll('main .layout.row');
+    for (const row of rows) {
+      const combos = getPresetCombos(row);
+      if (combos) return { row, combos };
+    }
+    return null;
+  }
+
+  function getComboValue(combo) {
+    if (!combo) return '';
+    const sel = combo.querySelector('.v-select__selection');
+    if (sel && normText(sel.textContent)) return normText(sel.textContent);
+    const input = combo.querySelector('input[type="text"]');
+    if (input && normText(input.value)) return normText(input.value);
+    return '';
+  }
+
+  function findSubmitBtn(row) {
+    return [...row.querySelectorAll('button.v-btn')].find(b => /確定/.test(b.textContent || '')) || null;
+  }
+
+  function getActiveMenus(combo) {
+    const owns = combo && (combo.getAttribute('aria-owns') || combo.getAttribute('aria-controls'));
+    if (owns) {
+      const byId = owns.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean);
+      if (byId.length) return byId.filter(el => el.classList.contains('menuable__content__active'));
+    }
+    return [...document.querySelectorAll('.v-menu__content.menuable__content__active')];
+  }
+
+  function findMatchingTile(menus, target) {
+    const want = normText(target);
+    let hasRealOptions = false;
+    for (const menu of menus) {
+      const tiles = [...menu.querySelectorAll('.v-list__tile')];
+      for (const tile of tiles) {
+        const titleEl = tile.querySelector('.v-list__tile__title') || tile;
+        const text = normText(titleEl.textContent);
+        if (!text || /^no data available$/i.test(text) || /^無資料$/.test(text)) continue;
+        hasRealOptions = true;
+        if (text === want) return { tile, hasRealOptions };
+      }
+    }
+    return { tile: null, hasRealOptions };
+  }
+
+  function closeMenus() {
+    const target = document.activeElement || document;
+    target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+    const overlay = document.querySelector('.v-overlay--active');
+    if (overlay) overlay.click();
+  }
+
+  function openCombo(combo, useMouseDown) {
+    if (getActiveMenus(combo).length) return;
+    const slot = combo.querySelector('.v-select__slot') || combo.querySelector('.v-input__slot') || combo;
+    if (useMouseDown) {
+      slot.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    }
+    slot.click();
+  }
+
+  async function selectComboOption(combo, target, timeoutMs = 6000) {
+    const want = normText(target);
+    if (!want) return true;
+    const deadline = Date.now() + timeoutMs;
+    let retriedReopen = false;
+
+    openCombo(combo, false);
+    let openedAt = Date.now();
+    while (Date.now() < deadline) {
+      await sleep(80);
+      const menus = getActiveMenus(combo);
+      if (menus.length) {
+        const { tile, hasRealOptions } = findMatchingTile(menus, want);
+        if (tile) {
+          tile.click();
+          await sleep(140);
+          return true;
+        }
+        if (!hasRealOptions && !retriedReopen && Date.now() - openedAt > 1400) {
+          retriedReopen = true;
+          closeMenus();
+          await sleep(100);
+          openCombo(combo, false);
+          openedAt = Date.now();
+        }
+      } else if (!retriedReopen && Date.now() - openedAt > 600) {
+        retriedReopen = true;
+        openCombo(combo, true);
+        openedAt = Date.now();
+      }
+    }
+    closeMenus();
+    return false;
+  }
+
+  function refreshPresetBar(bar) {
+    const applyBtn = bar.querySelector('.ngpa-preset-apply');
+    const clearBtn = bar.querySelector('.ngpa-preset-clear');
+    const preset = getSavedPreset();
+    if (preset) {
+      applyBtn.hidden = false;
+      clearBtn.hidden = false;
+      applyBtn.textContent = `帶入：${formatPresetLabel(preset)}`;
+      applyBtn.title = `自動帶入（保留目前學期）並查詢：\n${formatPresetFull(preset)}`;
+    } else {
+      applyBtn.hidden = true;
+      clearBtn.hidden = true;
+    }
+  }
+
+  function processClassPreset() {
+    const found = findClassFilterRow();
+    if (!found) return;
+    const { row } = found;
+    if (!row.parentElement) return;
+    const next = row.nextElementSibling;
+    if (next && next.classList.contains('ngpa-preset-bar')) return;
+
+    const bar = document.createElement('div');
+    bar.className = 'ngpa-preset-bar';
+    bar.innerHTML = `
+      <button type="button" class="ngpa-preset-apply" hidden></button>
+      <button type="button" class="ngpa-preset-clear" title="清除記憶的班級條件" hidden>×</button>
+      <button type="button" class="ngpa-preset-save" title="記住目前的學院、系別、學制、年級（不含學期）">記住目前選擇</button>
+      <span class="ngpa-preset-status"></span>`;
+    row.parentElement.insertBefore(bar, row.nextSibling);
+
+    const applyBtn = bar.querySelector('.ngpa-preset-apply');
+    const clearBtn = bar.querySelector('.ngpa-preset-clear');
+    const saveBtn = bar.querySelector('.ngpa-preset-save');
+    const status = bar.querySelector('.ngpa-preset-status');
+    let applying = false;
+
+    refreshPresetBar(bar);
+
+    saveBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      const cur = findClassFilterRow();
+      if (!cur) return;
+      const preset = {};
+      for (const f of PRESET_FIELDS) preset[f.key] = getComboValue(cur.combos[f.key]);
+      if (!preset.college) {
+        status.textContent = '請先選擇學院（與系別 / 學制 / 年級）再按記住';
+        return;
+      }
+      GM_setValue(PRESET_KEY, preset);
+      refreshPresetBar(bar);
+      status.textContent = `已記住：${formatPresetFull(preset)}`;
+    });
+
+    clearBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (applying) return;
+      GM_deleteValue(PRESET_KEY);
+      refreshPresetBar(bar);
+      status.textContent = '已清除記憶';
+    });
+
+    applyBtn.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (applying) return;
+      const preset = getSavedPreset();
+      if (!preset) {
+        refreshPresetBar(bar);
+        return;
+      }
+      applying = true;
+      applyBtn.disabled = true;
+      saveBtn.disabled = true;
+      clearBtn.disabled = true;
+      let changedParent = false;
+      try {
+        for (let i = 0; i < PRESET_FIELDS.length; i++) {
+          const f = PRESET_FIELDS[i];
+          const want = preset[f.key];
+          if (!want) continue;
+          const cur = findClassFilterRow();
+          if (!cur) {
+            status.textContent = '已離開班級課表頁面';
+            return;
+          }
+          const combo = cur.combos[f.key];
+          if (!changedParent && getComboValue(combo) === want) continue;
+          status.textContent = `帶入中：${f.label}（${want}）…`;
+          if (changedParent) await sleep(300);
+          const ok = await selectComboOption(combo, want);
+          if (!ok) {
+            status.textContent = `找不到「${f.label}：${want}」，請手動確認`;
+            return;
+          }
+          changedParent = true;
+        }
+        const cur = findClassFilterRow();
+        const submitBtn = cur && findSubmitBtn(cur.row);
+        if (submitBtn) {
+          await sleep(150);
+          submitBtn.click();
+          status.textContent = `已帶入並查詢：${formatPresetFull(preset)}`;
+        } else {
+          status.textContent = `已帶入：${formatPresetFull(preset)}（請手動按確定）`;
+        }
+      } finally {
+        applying = false;
+        applyBtn.disabled = false;
+        saveBtn.disabled = false;
+        clearBtn.disabled = false;
+      }
+    });
+  }
+
   // ---------- 課程資訊對話框：打開時才查詢 ----------
   function processDialogs() {
     document.querySelectorAll('.v-dialog--active').forEach(dlg => {
@@ -1256,10 +1521,19 @@
       .ngpa-info-th, .ngpa-gpa-th { white-space: nowrap; }
       .ngpa-gpa-th { cursor: pointer; user-select: none; }
       .ngpa-gpa-th:hover { color: #1976d2; }
-      .ngpa-toolbar { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-family: system-ui, sans-serif; }
+      .ngpa-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 6px 0; font-family: system-ui, sans-serif; }
       .ngpa-batch-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
       .ngpa-batch-btn:hover { background: #e3f2fd; }
       .ngpa-batch-status { font-size: 12px; color: #616161; }
+      .ngpa-preset-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; padding: 0 4px; font-family: system-ui, sans-serif; }
+      .ngpa-preset-apply { border: 1px solid #2e7d32; color: #fff; background: #2e7d32; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
+      .ngpa-preset-apply:hover:not(:disabled) { background: #1b5e20; }
+      .ngpa-preset-apply:disabled, .ngpa-preset-save:disabled, .ngpa-preset-clear:disabled { opacity: .6; cursor: default; }
+      .ngpa-preset-save { border: 1px solid #78909c; color: #455a64; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
+      .ngpa-preset-save:hover:not(:disabled) { border-color: #1976d2; color: #1976d2; background: #e3f2fd; }
+      .ngpa-preset-clear { border: 1px solid #e0e0e0; color: #757575; background: #fff; border-radius: 50%; width: 22px; height: 22px; line-height: 18px; text-align: center; padding: 0; font-size: 13px; cursor: pointer; }
+      .ngpa-preset-clear:hover:not(:disabled) { border-color: #c62828; color: #c62828; background: #ffebee; }
+      .ngpa-preset-status { font-size: 12px; color: #616161; }
       .ngpa-info-td { padding: 0 5px !important; }
       .ngpa-gpa-td { padding: 0 6px !important; text-align: center; white-space: nowrap; }
       .ngpa-gpa-btn { border: 1px solid #b0bec5; color: #546e7a; background: #fafafa; border-radius: 12px; padding: 2px 9px; font-size: 11px; font-weight: 500; cursor: pointer; line-height: 1.5; transition: background .15s, border-color .15s, color .15s; }
@@ -1302,7 +1576,7 @@
     let scheduled = false;
     const tick = () => {
       scheduled = false;
-      try { processTables(); processDialogs(); } catch (e) { console.error('[NTUST GPA]', e); }
+      try { processClassPreset(); processTables(); processDialogs(); } catch (e) { console.error('[NTUST GPA]', e); }
     };
     new MutationObserver(() => {
       if (!scheduled) { scheduled = true; setTimeout(tick, 50); }
