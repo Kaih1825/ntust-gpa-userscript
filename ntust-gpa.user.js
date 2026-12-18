@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.7.1
+// @version      4.7.2
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -944,7 +944,7 @@
   // ---------- 班級課表：最右邊加上「課程資訊」按鈕 ----------
   // 「無資料」之類只有一格 colspan 的列
   const isEmptyRow = tr => [...tr.children].some(td => td.colSpan > 1);
-  const ownCell = el => ['ngpa-info-td', 'ngpa-info-th', 'ngpa-gpa-td', 'ngpa-gpa-th']
+  const ownCell = el => ['ngpa-info-td', 'ngpa-info-th', 'ngpa-gpa-td', 'ngpa-gpa-th', 'ngpa-pad-td']
     .some(c => el.classList.contains(c));
 
   function showGpaResult(cell, code, h) {
@@ -1174,10 +1174,10 @@
       if (codeIdx < 0) return;
 
       const allRows = [...table.querySelectorAll('tbody > tr')];
-      // Vue 重用列變成「無資料」colspan 列時，清掉殘留的 GPA 與大綱欄
+      // Vue 重用列變成「無資料」colspan 列時，清掉殘留的 GPA、補位格與大綱欄
       allRows.forEach(tr => {
         if (isEmptyRow(tr)) {
-          tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td').forEach(td => td.remove());
+          tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td, :scope > .ngpa-pad-td').forEach(td => td.remove());
         }
       });
       const rows = allRows.filter(tr => !isEmptyRow(tr));
@@ -1189,7 +1189,7 @@
       if (!hasCodes) {
         // 沒有任何課程時，清掉殘留的 GPA / 大綱表頭與「整頁GPA」按鈕
         headRow.querySelectorAll(':scope > .ngpa-gpa-th, :scope > .ngpa-info-th').forEach(th => th.remove());
-        rows.forEach(tr => tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td').forEach(td => td.remove()));
+        rows.forEach(tr => tr.querySelectorAll(':scope > .ngpa-gpa-td, :scope > .ngpa-info-td, :scope > .ngpa-pad-td').forEach(td => td.remove()));
         hideTableToolbar(table);
         return;
       }
@@ -1222,18 +1222,41 @@
       }
       if (gpaTh !== headRow.firstElementChild) headRow.insertBefore(gpaTh, headRow.firstElementChild);
 
-      // 最右邊：統一在表格最後固定加上「大綱」欄（無論是否有「選取」或原生「⋯」欄）
+      // 最右邊：統一在表格最後固定加上「大綱」欄；若系統表頭多出 <th>（如登入後的「選取」卻漏了對應 <td>），
+      // 在「大綱」前補上空白格，確保「大綱」永遠精準對齊表頭而不會錯位塞進「選取」底下
+      const headerCount = ths.reduce((a, th) => a + (th.colSpan || 1), 0);
       rows.forEach(tr => {
         const code = codeOf(tr) || '';
+        const existingPads = [...tr.querySelectorAll(':scope > .ngpa-pad-td')];
+        const nativeCount = [...tr.children].filter(td => !ownCell(td)).reduce((a, td) => a + (td.colSpan || 1), 0);
+        const needPads = Math.max(0, headerCount - nativeCount);
         let cell = tr.querySelector(':scope > .ngpa-info-td');
-        const needMove = !cell || cell !== tr.lastElementChild;
-        if (!needMove && cell.dataset.code === code && (!code || cell.querySelector('.ngpa-info'))) return;
+
+        let padsAligned = existingPads.length === needPads && !!cell && cell === tr.lastElementChild;
+        if (padsAligned && needPads > 0) {
+          let prev = cell.previousElementSibling;
+          for (let i = 0; i < needPads; i++) {
+            if (!prev || !prev.classList.contains('ngpa-pad-td')) { padsAligned = false; break; }
+            prev = prev.previousElementSibling;
+          }
+        }
+        const contentOk = !!cell && cell.dataset.code === code && (!code || !!cell.querySelector('.ngpa-info'));
+        if (padsAligned && contentOk) return;
+
         if (!cell) {
           cell = document.createElement('td');
           cell.className = 'ngpa-info-td';
         }
-        if (needMove) tr.appendChild(cell);   // 沒有課號的列也留一格空白，避免錯位
-        if (cell.dataset.code === code && (!code || cell.querySelector('.ngpa-info'))) return;
+        if (!padsAligned) {
+          existingPads.forEach(p => p.remove());
+          for (let p = 0; p < needPads; p++) {
+            const pad = document.createElement('td');
+            pad.className = 'ngpa-pad-td';
+            tr.appendChild(pad);
+          }
+          tr.appendChild(cell);   // 沒有課號的列也留一格空白，避免錯位
+        }
+        if (contentOk) return;
         cell.dataset.code = code;
         cell.innerHTML = '';
         if (!code) return;
@@ -1833,6 +1856,7 @@
       .ngpa-preset-save:hover:not(:disabled) { border-color: #1976d2; color: #1976d2; background: #e3f2fd; }
       .ngpa-preset-err { font-size: 12px; color: #c62828; }
       .ngpa-info-td { padding: 0 5px !important; }
+      .ngpa-pad-td { padding: 0 !important; }
       .ngpa-gpa-td { padding: 0 6px !important; text-align: center; white-space: nowrap; }
       .ngpa-gpa-btn { border: 1px solid #b0bec5; color: #546e7a; background: #fafafa; border-radius: 12px; padding: 2px 9px; font-size: 11px; font-weight: 500; cursor: pointer; line-height: 1.5; transition: background .15s, border-color .15s, color .15s; }
       .ngpa-gpa-btn:hover:not(:disabled) { border-color: #1976d2; color: #1976d2; background: #e3f2fd; }
