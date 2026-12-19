@@ -4,9 +4,9 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.7.3
+// @version      4.8.0
 // @license      MIT
-// @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與一鍵批次查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入，並在班級課表補上課程資訊按鈕
+// @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與整頁查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入、外語課程基礎/中階/進階英文篩選，並在班級課表補上大綱按鈕
 // @match        https://querycourse.ntust.edu.tw/*
 // @match        https://myntust.com/*
 // @connect      myntust.com
@@ -1059,7 +1059,7 @@
         btn.textContent = '停止中…';
         return;
       }
-      const allCoded = [...table.querySelectorAll('tbody > tr > .ngpa-gpa-td')]
+      const allCoded = [...table.querySelectorAll('tbody > tr:not(.ngpa-fl-hidden) > .ngpa-gpa-td')]
         .filter(td => td.dataset.code);
       const codes = [...new Set(allCoded.filter(td => !getCachedHistory(td.dataset.code)).map(td => td.dataset.code))];
       if (!codes.length) {
@@ -1165,6 +1165,87 @@
     }
   }
 
+  // ---------- 外語課程：基礎 / 中階 / 進階英文篩選 ----------
+  const FL_LEVELS = [
+    { key: 'all', label: '全部', title: '顯示全部外語課程', re: null },
+    { key: 'basic', label: '基礎', title: '基礎模組課程（初階英文）', re: /基礎模組|初階模組/ },
+    { key: 'mid', label: '中階', title: '中階模組課程', re: /中階模組/ },
+    { key: 'adv', label: '進階', title: '進階模組課程', re: /進階模組/ },
+  ];
+
+  function isForeignLangTab() {
+    const tab = document.querySelector('main .v-tabs__item--active');
+    return !!tab && /^(外語課程|Foreign\s*Language)/i.test(tab.textContent.trim());
+  }
+
+  function ensureFlFilterWrap(bar) {
+    let wrap = bar.querySelector('.ngpa-fl-wrap');
+    if (wrap) return wrap;
+    wrap = document.createElement('span');
+    wrap.className = 'ngpa-fl-wrap';
+    FL_LEVELS.forEach(lv => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'ngpa-fl-btn' + (lv.key === 'all' ? ' on' : '');
+      b.dataset.level = lv.key;
+      b.textContent = lv.label;
+      b.title = lv.title;
+      b.addEventListener('click', e => {
+        e.stopPropagation();
+        const cur = bar.dataset.flLevel || 'all';
+        const next = (lv.key !== 'all' && cur === lv.key) ? 'all' : lv.key;
+        bar.dataset.flLevel = next;
+        wrap.querySelectorAll('.ngpa-fl-btn').forEach(x => x.classList.toggle('on', x.dataset.level === next));
+        if (next !== 'all') {
+          document.dispatchEvent(new CustomEvent('ngpa-show-all-rows'));
+        }
+        processTables();
+      });
+      wrap.appendChild(b);
+    });
+    const cnt = document.createElement('span');
+    cnt.className = 'ngpa-fl-count';
+    wrap.appendChild(cnt);
+    bar.appendChild(wrap);
+    return wrap;
+  }
+
+  function syncForeignLangFilter(table, bar, ths, rows, codeOf) {
+    const remarkIdx = ths.findIndex(th => /備註|Remark|Note/i.test(th.textContent));
+    const show = !!bar && bar.classList.contains('ngpa-toolbar') && isForeignLangTab() && remarkIdx >= 0 && table.offsetParent !== null;
+    if (!show) {
+      rows.forEach(tr => { if (tr.classList.contains('ngpa-fl-hidden')) tr.classList.remove('ngpa-fl-hidden'); });
+      const existing = bar && bar.querySelector('.ngpa-fl-wrap');
+      if (existing && !existing.hidden) existing.hidden = true;
+      return;
+    }
+    const wrap = ensureFlFilterWrap(bar);
+    if (wrap.hidden) wrap.hidden = false;
+    const level = bar.dataset.flLevel || 'all';
+    const def = FL_LEVELS.find(x => x.key === level) || FL_LEVELS[0];
+    let lastMatched = false;
+    let count = 0;
+    rows.forEach(tr => {
+      const code = codeOf(tr) || '';
+      let hide = false;
+      if (def.re) {
+        if (code) {
+          const tds = [...tr.children].filter(td => !ownCell(td));
+          const remark = tds[remarkIdx] ? tds[remarkIdx].textContent : '';
+          lastMatched = def.re.test(remark);
+          hide = !lastMatched;
+        } else {
+          hide = !lastMatched;
+        }
+      }
+      if (tr.classList.contains('ngpa-fl-hidden') !== hide) tr.classList.toggle('ngpa-fl-hidden', hide);
+      if (!hide && code) count++;
+    });
+    const cntEl = wrap.querySelector('.ngpa-fl-count');
+    const nextText = def.re ? `${count} 門` : '';
+    if (cntEl && cntEl.textContent !== nextText) cntEl.textContent = nextText;
+  }
+
   function processTables() {
     document.querySelectorAll('main table').forEach(table => {
       const headRow = table.querySelector('thead tr');
@@ -1206,7 +1287,8 @@
         if (gpaCell !== tr.firstElementChild) tr.insertBefore(gpaCell, tr.firstElementChild);
         if (needRender) renderGpaCell(gpaCell, code);
       });
-      if (hasCodes) ensureTableToolbar(table);
+      const toolbarBar = hasCodes ? ensureTableToolbar(table) : null;
+      syncForeignLangFilter(table, toolbarBar, ths, rows, codeOf);
 
       let gpaTh = headRow.querySelector(':scope > .ngpa-gpa-th');
       if (!gpaTh) {
@@ -1680,6 +1762,49 @@
           st.dispatch('queryDetial', { courseNo: code, Semester: (item && item.Semester) || st.state.select_semester });
         });
 
+        document.addEventListener('ngpa-show-all-rows', function () {
+          var norm = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); };
+          var findVs = function (el) {
+            var cur = el;
+            for (var i = 0; i < 4 && cur; i++) {
+              if (cur.__vue__ && typeof cur.__vue__.selectItem === 'function') return cur.__vue__;
+              cur = cur.parentElement;
+            }
+            return null;
+          };
+          var itemText = function (vs, item) {
+            if (typeof vs.getText === 'function') return norm(vs.getText(item));
+            if (item == null) return '';
+            if (typeof item === 'object') {
+              var k = vs.itemText || 'text';
+              return norm(item[k] != null ? item[k] : (item.text != null ? item.text : item.name));
+            }
+            return norm(item);
+          };
+          var curVal = function (combo, vs) {
+            var sel = combo.querySelector('.v-select__selection');
+            if (sel && norm(sel.textContent)) return norm(sel.textContent);
+            if (vs && vs.selectedItems && vs.selectedItems.length) return itemText(vs, vs.selectedItems[0]);
+            return '';
+          };
+          var selects = document.querySelectorAll('main .v-datatable__actions__select .v-select, main .v-datatable__actions__select [role="combobox"]');
+          for (var i = 0; i < selects.length; i++) {
+            if (selects[i].offsetParent === null) continue;
+            var vs = findVs(selects[i]);
+            if (!vs || !Array.isArray(vs.items)) continue;
+            var allItem = null;
+            for (var j = 0; j < vs.items.length; j++) {
+              var it = vs.items[j];
+              var txt = itemText(vs, it);
+              var val = typeof vs.getValue === 'function' ? vs.getValue(it) : (it && typeof it === 'object' ? it.value : it);
+              if (val === -1 || /^(全部|All)$/i.test(txt)) { allItem = it; break; }
+            }
+            if (allItem === null) continue;
+            if (/^(全部|All)$/i.test(curVal(selects[i], vs))) continue;
+            vs.selectItem(allItem);
+          }
+        });
+
         document.addEventListener('ngpa-apply-preset', function (e) {
           var detail = e.detail || {};
           var reqId = detail.reqId;
@@ -1845,6 +1970,13 @@
       .ngpa-batch-btn { border: 1px solid #1976d2; color: #1976d2; background: #fff; border-radius: 14px; padding: 3px 12px; font-size: 12px; font-weight: 500; cursor: pointer; }
       .ngpa-batch-btn:hover { background: #e3f2fd; }
       .ngpa-batch-status { font-size: 12px; color: #616161; }
+      .ngpa-fl-wrap { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-left: 8px; border-left: 1px solid #d0d0d0; }
+      .ngpa-fl-wrap[hidden] { display: none !important; }
+      .ngpa-fl-btn { border: 1px solid #bdbdbd; color: #424242; background: #fff; border-radius: 14px; padding: 2px 11px; font-size: 12px; font-weight: 500; cursor: pointer; }
+      .ngpa-fl-btn:hover { border-color: #1976d2; color: #1976d2; }
+      .ngpa-fl-btn.on { border-color: #1976d2; background: #1976d2; color: #fff; }
+      .ngpa-fl-count { font-size: 12px; color: #616161; }
+      .ngpa-fl-hidden { display: none !important; }
       .ngpa-action-group { flex: 0 0 auto !important; max-width: none !important; display: flex !important; align-items: center; gap: 8px; }
       .ngpa-action-group .v-btn { margin: 0 !important; min-width: 0 !important; width: auto !important; flex: 0 0 auto !important; padding: 0 14px !important; }
       .ngpa-preset-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 8px; padding: 0 4px; font-family: system-ui, sans-serif; }
