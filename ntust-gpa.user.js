@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/Kaih1825/ntust-gpa-userscript
 // @updateURL    https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
 // @downloadURL  https://raw.githubusercontent.com/Kaih1825/ntust-gpa-userscript/main/ntust-gpa.user.js
-// @version      4.8.0
+// @version      4.8.1
 // @license      MIT
 // @description  在台科大課程查詢系統顯示 myNTUST 歷年成績分佈與平均 GPA，支援免 API 跨分頁通訊、官方 API、表格 GPA 欄與整頁查詢、排序、同教師篩選、人數/百分比切換、班級課表常用條件記憶與一鍵帶入、外語課程基礎/中階/進階英文篩選，並在班級課表補上大綱按鈕
 // @match        https://querycourse.ntust.edu.tw/*
@@ -39,6 +39,7 @@
   const IFRAME_IDLE_TIMEOUT = 8000;
   const RATE_LIMIT_COOLDOWN = 60 * 1000;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const fmtSem = s => (s.length >= 4 ? s.slice(0, -1) + '-' + s.slice(-1) : s);
 
   // ---------- 清掉舊版留下的資料（僅執行一次） ----------
   if (!GM_getValue('migratedV4', false)) {
@@ -78,7 +79,7 @@
     let body = null;
     try { body = JSON.parse(text); } catch (e) { /* ignore */ }
     if (status === 200 && body && body.success) return body;
-    if (status === 404) return null;
+    if (status === 204 || status === 404) return null;
     if (!hasToken && (status === 401 || status === 403)) {
       throw new GpaError('NO_TOKEN', '尚未設定 API Token');
     }
@@ -149,16 +150,22 @@
         try { window.parent.postMessage(Object.assign({ source: 'ngpa-iframe', rpcId: id, type: type }, data), site); }
         catch (e) {}
       };
-      var handle = function (url, status, text) {
+      var parseRate = function (val) {
+        if (val == null || val === '') return null;
+        var n = Number(val);
+        return isFinite(n) && n >= 0 ? Math.floor(n) : null;
+      };
+      var handle = function (url, status, text, rateRemaining) {
         if (!url) return;
+        var extra = rateRemaining !== null ? { rateRemaining: rateRemaining } : {};
         var mCourse = url.match(/\/api\/courses\/([^/?#]+)(?:[?#]|$)/);
         if (mCourse) {
-          sendMsg('course', { code: decodeURIComponent(mCourse[1]), status: status, text: text });
+          sendMsg('course', Object.assign({ code: decodeURIComponent(mCourse[1]), status: status, text: text }, extra));
           return;
         }
         var mGrade = url.match(/\/api\/grades\/([^/?#]+)\/(\d{3,4}[12])(?:[?#]|$)/);
         if (mGrade) {
-          sendMsg('grade', { code: decodeURIComponent(mGrade[1]), sem: mGrade[2], status: status, text: text });
+          sendMsg('grade', Object.assign({ code: decodeURIComponent(mGrade[1]), sem: mGrade[2], status: status, text: text }, extra));
         }
       };
       var origOpen = XMLHttpRequest.prototype.open;
@@ -170,29 +177,34 @@
       XMLHttpRequest.prototype.send = function () {
         var xhr = this;
         xhr.addEventListener('load', function () {
+          var isEmptyStatus = xhr.status === 204 || xhr.status === 404;
           var text = (xhr.responseType === '' || xhr.responseType === 'text')
             ? xhr.responseText
-            : (xhr.responseType === 'json' && xhr.response != null ? JSON.stringify(xhr.response) : null);
-          if (text !== null) handle(xhr._ngpaUrl, xhr.status, text);
+            : (xhr.responseType === 'json' && xhr.response != null ? JSON.stringify(xhr.response) : (isEmptyStatus ? '' : null));
+          var rate = null;
+          try { rate = parseRate(xhr.getResponseHeader && xhr.getResponseHeader('x-ratelimit-remaining')); } catch (e) {}
+          if (text !== null) handle(xhr._ngpaUrl, xhr.status, text, rate);
         });
-        xhr.addEventListener('error', function () { handle(xhr._ngpaUrl, 0, ''); });
-        xhr.addEventListener('timeout', function () { handle(xhr._ngpaUrl, 0, ''); });
+        xhr.addEventListener('error', function () { handle(xhr._ngpaUrl, 0, '', null); });
+        xhr.addEventListener('timeout', function () { handle(xhr._ngpaUrl, 0, '', null); });
         return origSend.apply(this, arguments);
       };
       var origFetch = window.fetch;
       if (typeof origFetch === 'function') {
         window.fetch = function (input) {
-          var url = typeof input === 'string' ? input : (input && input.url) || '';
+          var url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
           return origFetch.apply(this, arguments).then(function (res) {
             if (/\/api\/(courses|grades)\//.test(url)) {
+              var rate = null;
+              try { rate = parseRate(res.headers && res.headers.get && res.headers.get('x-ratelimit-remaining')); } catch (e) {}
               res.clone().text()
-                .then(function (text) { handle(url, res.status, text); })
-                .catch(function () { handle(url, 0, ''); });
+                .then(function (text) { handle(url, res.status, text, rate); })
+                .catch(function () { handle(url, 0, '', rate); });
             }
             return res;
           }, function (err) {
             if (/\/api\/(courses|grades)\//.test(url)) {
-              handle(url, 0, '');
+              handle(url, 0, '', null);
             }
             throw err;
           });
@@ -225,14 +237,17 @@
 
       let settled = false;
       let courseDone = false;
-      let timedOut = false;
-      let sawRateLimit = false;
-      let transientErrors = 0;
-      let lastErrorStatus = 0;
       let expectedSems = [];
       const lecturerBySem = {};
       const gradeMap = new Map();
       const receivedSems = new Set();
+      const failedSems = new Map(); // sem -> status（重試成功時會清除）
+      let minRateRemaining = null;
+      const trackRate = d => {
+        if (Number.isFinite(d.rateRemaining) && d.rateRemaining >= 0) {
+          minRateRemaining = minRateRemaining === null ? d.rateRemaining : Math.min(minRateRemaining, d.rateRemaining);
+        }
+      };
       let mainTimer = null;
       let settleTimer = null;
 
@@ -254,11 +269,24 @@
           })
           .filter(Boolean)
           .sort((a, b) => a.semester.localeCompare(b.semester));
-        return { semesters, via: 'web' };
+        return minRateRemaining !== null
+          ? { semesters, via: 'web', rateRemaining: minRateRemaining }
+          : { semesters, via: 'web' };
       };
 
-      // 只有「全部預期學期都正常回應（200 或 404）」才視為完整結果（含真正的無資料）；
-      // 逾時、429 或任何非 404 錯誤絕不能被當成「無資料」寫進快取
+      const formatFailure = (failedEntries, missingSems) => {
+        const parts = failedEntries.map(([sem, st]) => {
+          const reason = st === 0 ? '連線錯誤' : st === 200 ? '回應異常' : `HTTP ${st}`;
+          return `${fmtSem(sem)} ${reason}`;
+        });
+        if (missingSems.length) {
+          parts.push(`${missingSems.map(fmtSem).join('、')} 逾時`);
+        }
+        return parts.join('、');
+      };
+
+      // 只有「全部預期學期都正常回應（200、204 或 404）」才視為完整結果（含真正的無資料）；
+      // 逾時、429 或任何其他錯誤絕不能被當成「無資料」寫進快取
       const finishWithOutcome = () => {
         if (!courseDone) {
           finish(reject, new GpaError('NET', 'myNTUST 分頁載入逾時'));
@@ -268,13 +296,16 @@
           finish(resolve, { semesters: [], via: 'web' });
           return;
         }
-        const allReceived = expectedSems.every(s => receivedSems.has(s));
-        const incomplete = timedOut || sawRateLimit || transientErrors > 0 || !allReceived;
+        const missingSems = expectedSems.filter(s => !receivedSems.has(s));
+        const failedEntries = expectedSems.filter(s => failedSems.has(s)).map(s => [s, failedSems.get(s)]);
+        const sawRateLimit = failedEntries.some(([, st]) => st === 429);
+        const lastErrorStatus = failedEntries.length ? failedEntries[failedEntries.length - 1][1] : 0;
+        const incomplete = failedEntries.length > 0 || missingSems.length > 0;
         if (incomplete) {
           if (gradeMap.size === 0) {
             if (sawRateLimit) {
               finish(reject, new GpaError('LIMIT', 'myNTUST 請求太頻繁（HTTP 429），請稍後再試'));
-            } else if (timedOut) {
+            } else if (missingSems.length > 0 && failedEntries.length === 0) {
               finish(reject, new GpaError('NET', 'myNTUST 成績載入逾時，請稍後重試'));
             } else {
               const suffix = lastErrorStatus ? `（HTTP ${lastErrorStatus}）` : '';
@@ -282,7 +313,7 @@
             }
             return;
           }
-          finish(resolve, { ...buildResult(), partial: true });
+          finish(resolve, { ...buildResult(), partial: true, partialDetail: formatFailure(failedEntries, missingSems) });
           return;
         }
         finish(resolve, buildResult());
@@ -291,7 +322,6 @@
       const resetIdleTimer = () => {
         clearTimeout(settleTimer);
         settleTimer = setTimeout(() => {
-          timedOut = true;
           finishWithOutcome();
         }, IFRAME_IDLE_TIMEOUT);
       };
@@ -316,6 +346,7 @@
         if (d.code && String(d.code).toUpperCase() !== upperCode) return;
 
         if (d.type === 'course') {
+          trackRate(d);
           if (d.status === 401 || d.status === 403) {
             finish(reject, new GpaError('LOGIN', 'myNTUST 尚未登入，請先在 myNTUST 分頁登入後重試'));
             return;
@@ -324,8 +355,10 @@
             finish(reject, new GpaError('LIMIT', 'myNTUST 請求太頻繁（HTTP 429），請稍後再試'));
             return;
           }
-          if (d.status === 404) {
-            finish(resolve, { semesters: [], via: 'web' });
+          if (d.status === 204 || d.status === 404) {
+            finish(resolve, minRateRemaining !== null
+              ? { semesters: [], via: 'web', rateRemaining: minRateRemaining }
+              : { semesters: [], via: 'web' });
             return;
           }
           if (d.status === 0) {
@@ -351,27 +384,28 @@
           return;
         }
         if (d.type === 'grade') {
+          trackRate(d);
           if (d.status === 401 || d.status === 403) {
             finish(reject, new GpaError('LOGIN', 'myNTUST 尚未登入，請先在 myNTUST 分頁登入後重試'));
             return;
           }
           if (d.status === 429) {
-            sawRateLimit = true;
-            lastErrorStatus = 429;
+            failedSems.set(d.sem, 429);
           } else if (d.status === 200) {
             let body = null;
             let jsonOk = false;
             try { body = JSON.parse(d.text); jsonOk = true; } catch (err) { /* ignore */ }
             if (!jsonOk || (body && body.success === false)) {
-              transientErrors++;
-              lastErrorStatus = 200;
+              failedSems.set(d.sem, 200);
             } else {
+              failedSems.delete(d.sem);
               const parsed = parseWebGrades(body);
               if (parsed) gradeMap.set(d.sem, parsed);
             }
-          } else if (d.status !== 404) {
-            transientErrors++;
-            lastErrorStatus = d.status || 0;
+          } else if (d.status === 204 || d.status === 404) {
+            failedSems.delete(d.sem);
+          } else {
+            failedSems.set(d.sem, d.status || 0);
           }
           receivedSems.add(d.sem);
           if (courseDone) resetIdleTimer();
@@ -381,7 +415,6 @@
 
       window.addEventListener('message', onMsg);
       mainTimer = setTimeout(() => {
-        timedOut = true;
         finishWithOutcome();
       }, IFRAME_MAIN_TIMEOUT);
 
@@ -595,23 +628,23 @@
     ((course && course.data) || []).forEach(o => { lecturerBySem[String(o.semester)] = o.lecturer || ''; });
     const sems = ((course && course.summary && course.summary.available_semesters) || Object.keys(lecturerBySem))
       .map(String).filter(s => /^\d{3,4}[12]$/.test(s));
-    let failedCount = 0;
+    const failedNotes = [];
     let lastErr = null;
     const results = await Promise.all(sems.map(sem =>
       gmGet('/grades/' + encodeURIComponent(code) + '/' + sem)
         .then(parseGrades)
         .catch(e => {
           if (e.kind !== 'OTHER' && e.kind !== 'NET') throw e;
-          failedCount++;
+          failedNotes.push(`${fmtSem(sem)} ${e.message || '載入失敗'}`);
           lastErr = e;
           return null;
         })
         .then(g => g && { ...g, semester: sem, lecturer: lecturerBySem[sem] || '' })
     ));
     const semesters = results.filter(Boolean).sort((a, b) => a.semester.localeCompare(b.semester));
-    if (failedCount > 0) {
+    if (failedNotes.length > 0) {
       if (!semesters.length) throw lastErr || new GpaError('NET', '成績載入失敗，請稍後重試');
-      return { semesters, via: 'api', partial: true };
+      return { semesters, via: 'api', partial: true, partialDetail: failedNotes.join('、') };
     }
     return { semesters, via: 'api' };
   }
@@ -670,12 +703,18 @@
           throw e;
         }
       }
+      const { rateRemaining, ...cacheData } = d;
       const now = Date.now();
-      if (!d.partial) {
-        GM_setValue('c:' + code, { v: 3, t: now, d });
+      if (!cacheData.partial) {
+        GM_setValue('c:' + code, { v: 3, t: now, d: cacheData });
       }
-      syncTableCells(code, d);
-      return { ...d, cachedAt: d.partial ? 0 : now, fromCache: false };
+      syncTableCells(code, cacheData);
+      return {
+        ...cacheData,
+        cachedAt: cacheData.partial ? 0 : now,
+        fromCache: false,
+        ...(Number.isFinite(rateRemaining) ? { rateRemaining } : {}),
+      };
     })();
 
     inFlight.set(code, promise);
@@ -732,7 +771,6 @@
   }
   const fmtGpa = g => (g == null || !Number.isFinite(g) ? '—' : g.toFixed(2));
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const fmtSem = s => (s.length >= 4 ? s.slice(0, -1) + '-' + s.slice(-1) : s);
 
   // ---------- 圖表 (SVG) ----------
   let chartMode = GM_getValue('chartMode', 'count'); // 'count' | 'pct'
@@ -881,7 +919,7 @@
       });
 
       const cacheNote = h.partial
-        ? '部分學期載入失敗（未快取，點「重新整理」重試）'
+        ? `部分學期載入失敗${h.partialDetail ? '：' + h.partialDetail : ''}（未快取，點「重新整理」重試）`
         : (h.fromCache && h.cachedAt ? fmtAge(h.cachedAt) : '剛剛更新');
       el.innerHTML = `
         <div class="ngpa-head">
@@ -970,7 +1008,9 @@
     pill.className = 'ngpa-gpa-val';
     pill.style.background = gpaColor(all.gpa);
     pill.textContent = fmtGpa(all.gpa) + (h.partial ? '*' : '');
-    const partialNote = h.partial ? '（部分學期載入失敗，未快取）' : '';
+    const partialNote = h.partial
+      ? `（部分學期載入失敗${h.partialDetail ? '：' + h.partialDetail : ''}，未快取）`
+      : '';
     pill.title = `平均 GPA ${fmtGpa(all.gpa)}（${h.semesters.length} 學期・共 ${all.total} 人）${partialNote}，點擊查看詳情`;
     pill.addEventListener('click', e => {
       e.stopPropagation();
@@ -1077,8 +1117,10 @@
         if (cancelFlag) break;
         const code = codes[i];
         status.textContent = `${done + failed}/${codes.length}`;
+        let lastRate = null;
         try {
-          await getHistory(code);
+          const res = await getHistory(code);
+          if (res && Number.isFinite(res.rateRemaining)) lastRate = res.rateRemaining;
           done++;
         } catch (err) {
           if (err && (err.kind === 'LOGIN' || err.kind === 'NO_TOKEN' || err.kind === 'TOKEN' || err.kind === 'LIMIT')) {
@@ -1097,7 +1139,18 @@
           });
         }
         status.textContent = `${done + failed}/${codes.length}`;
-        if (!cancelFlag && i < codes.length - 1) await sleep(250);
+        if (!cancelFlag && i < codes.length - 1) {
+          const waitMs = lastRate !== null && lastRate <= 15 ? 5000
+            : lastRate !== null && lastRate <= 35 ? 1500
+            : 250;
+          if (waitMs >= 1500) {
+            status.textContent = `${done + failed}/${codes.length}・等${Math.ceil(waitMs / 1000)}s`;
+          }
+          const end = Date.now() + waitMs;
+          while (!cancelFlag && Date.now() < end) {
+            await sleep(Math.min(250, end - Date.now()));
+          }
+        }
       }
       running = false;
       wrap._ngpaRunning = false;
